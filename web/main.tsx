@@ -1,3 +1,4 @@
+import { AutomationView, AutomationBriefing } from "./automation.js";
 import React, { useState, useEffect, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -68,6 +69,7 @@ function App() {
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [view, setView] = useState("inbox"),
+    [inboxMailbox, setInboxMailbox] = useState(""),
     [boxes, setBoxes] = useState<any[]>([]),
     [drafts, setDrafts] = useState<any[]>([]),
     [alerts, setAlerts] = useState<any[]>([]),
@@ -101,18 +103,23 @@ function App() {
       .catch(() => {})
       .finally(() => setLoading(false));
   }, [login]);
-  const run = async (fn: () => Promise<void>) => {
+  const run = useCallback(async (fn: () => Promise<void>) => {
     setError("");
     try {
       await fn();
     } catch (e: any) {
       setError(e.message);
     }
-  };
+  }, []);
   useEffect(() => {
     if (!me) return;
     const did = new URLSearchParams(location.search).get("draft");
     if (did) void run(async () => setDraft(await api("/drafts/" + did)));
+    const linked = new URLSearchParams(location.search);
+    if (linked.has("automation") && me.workspaces.some((w: any) => w.id === linked.get("workspace"))) {
+      setWid(linked.get("workspace")!);
+      setView("automation");
+    }
   }, [me]);
   useEffect(() => {
     if (!me) return;
@@ -166,6 +173,7 @@ function App() {
             ["inbox", "Inbox", Inbox],
             ["drafts", "Review queue", FileCheck],
             ["monitoring", "Monitoring", Radio],
+            ["automation", "Automation & Permissions", ShieldCheck],
             ["mailboxes", "Mailboxes", Plug],
             ["members", "Team", Users],
             ["activity", "Activity", Activity],
@@ -176,6 +184,7 @@ function App() {
               className={view === key ? "active" : ""}
               key={key}
               onClick={() => {
+                if (key === "inbox") setInboxMailbox("");
                 setView(key);
                 setMobile(false);
               }}
@@ -238,6 +247,7 @@ function App() {
                     inbox: "Inbox",
                     drafts: "Review queue",
                     monitoring: "Monitoring",
+                    automation: "Automation & Permissions",
                     mailboxes: "Mailboxes",
                     members: "Team",
                     activity: "Activity",
@@ -309,26 +319,32 @@ function App() {
             </div>
           )}
           {view === "inbox" && (
-            <InboxView
-              key={wid}
-              onRefresh={refresh}
-              wid={wid}
-              boxes={workspaceBoxes}
-              cfg={cfg}
-              run={run}
-              onDraft={setDraft}
-              onConnect={() => setConnect(true)}
-              queueCount={
-                workspaceDrafts.filter((d) => d.status === "Needs review")
-                  .length
-              }
-              onQueue={() => setView("drafts")}
-              alertCount={
-                work?.settings.notifications === false
-                  ? 0
-                  : workspaceAlerts.filter((a) => !a.seen).length
-              }
-            />
+            <>
+              <AutomationBriefing key={wid} workspaceId={wid} api={api} onOpen={() => setView("automation")} />
+              <InboxView
+                key={wid + ":" + inboxMailbox}
+                onRefresh={refresh}
+                wid={wid}
+                boxes={workspaceBoxes}
+                initialMailboxId={workspaceBoxes.some((b) => b.id === inboxMailbox) ? inboxMailbox : ""}
+                cfg={cfg}
+                owner={work?.role === "owner"}
+                run={run}
+                onDraft={setDraft}
+                onConnect={() => setConnect(true)}
+                queueCount={
+                  workspaceDrafts.filter((d) => d.status === "Needs review")
+                    .length
+                }
+                onQueue={() => setView("drafts")}
+                onMailboxes={() => setView("mailboxes")}
+                alertCount={
+                  work?.settings.notifications === false
+                    ? 0
+                    : workspaceAlerts.filter((a) => !a.seen).length
+                }
+              />
+            </>
           )}
           {view === "drafts" && (
             <>
@@ -344,7 +360,7 @@ function App() {
                     <span className="count">{workspaceDrafts.length}</span>
                   </h3>
                   <span className="muted">
-                    Approval is required for every send
+                    Manual drafts require individual approval
                   </span>
                 </div>
                 {workspaceDrafts.length ? (
@@ -365,7 +381,7 @@ function App() {
                         <p>{d.content.body.slice(0, 120)}</p>
                         {d.result && <small>{d.result}</small>}
                       </span>
-                      <Badge text={d.status} />
+                      <Badge text={d.queue_status === "Approved" ? "Queued" : d.status} />
                       <ChevronRight size={18} />
                     </button>
                   ))
@@ -377,6 +393,11 @@ function App() {
                 )}
               </div>
             </>
+          )}
+          {view === "automation" && (
+            <AutomationView key={wid} workspaceId={wid} boxes={workspaceBoxes} owner={work?.role === "owner"} api={api} run={run}
+              initialMailboxId={params.get("mailbox") ?? undefined}
+              initialRuleId={params.get("automation") ?? undefined} />
           )}
           {view === "monitoring" && (
             <Monitoring
@@ -407,6 +428,10 @@ function App() {
                     run={run}
                     refresh={refresh}
                     canManage={work?.role !== "member"}
+                    onOpenInbox={() => {
+                      setInboxMailbox(b.id);
+                      setView("inbox");
+                    }}
                   />
                 ))}
                 {!workspaceBoxes.length && (
@@ -582,7 +607,13 @@ function Auth({ cfg, onLogin, error, run }: any) {
           : "login",
     ),
     [message, setMessage] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [showPassword, setShowPassword] = useState(false);
+  const changeMode = (next: string) => {
+    setShowPassword(false);
+    setMessage("");
+    setMode(next);
+  };
   const submit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(e.currentTarget));
@@ -596,6 +627,13 @@ function Auth({ cfg, onLogin, error, run }: any) {
           ...data,
           token: params.get("token"),
         });
+        if (mode === "reset") {
+          const url = new URL(location.href);
+          url.searchParams.delete("action");
+          url.searchParams.delete("token");
+          history.replaceState(history.state, "", url);
+          changeMode("login");
+        }
         setMessage(r.message);
       }
     });
@@ -656,7 +694,11 @@ function Auth({ cfg, onLogin, error, run }: any) {
           <p className="muted">
             {mode === "login"
               ? "Sign in to bring your inboxes together."
-              : "Follow the steps below to continue."}
+              : mode === "forgot"
+                ? "Enter your account email to request a password reset link."
+                : mode === "reset"
+                  ? "Choose a new password for your account."
+                  : "Follow the steps below to continue."}
           </p>
           {error && (
             <div className="alert error" role="alert">
@@ -690,18 +732,32 @@ function Auth({ cfg, onLogin, error, run }: any) {
               </Field>
             )}
             {["login", "register", "reset"].includes(mode) && (
-              <Field label="Password">
-                <input
-                  type="password"
-                  name="password"
-                  required
-                  minLength={mode === "login" ? 1 : 12}
-                  autoComplete={
-                    mode === "login" ? "current-password" : "new-password"
-                  }
-                />
+              <div className="field" key={mode}>
+                <label htmlFor="auth-password">
+                  {mode === "reset" ? "New password" : "Password"}
+                </label>
+                <div className="auth-password">
+                  <input
+                    id="auth-password"
+                    type={showPassword ? "text" : "password"}
+                    name="password"
+                    required
+                    minLength={mode === "login" ? 1 : 12}
+                    autoComplete={
+                      mode === "login" ? "current-password" : "new-password"
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-controls="auth-password"
+                    onClick={() => setShowPassword((visible) => !visible)}
+                  >
+                    {showPassword ? "Hide password" : "Show password"}
+                  </button>
+                </div>
                 {mode !== "login" && <small>At least 12 characters.</small>}
-              </Field>
+              </div>
             )}
             <button className="primary wide" disabled={busy}>
               {busy
@@ -710,21 +766,27 @@ function Auth({ cfg, onLogin, error, run }: any) {
                   ? "Sign in"
                   : mode === "verify"
                     ? "Verify email"
-                    : "Continue"}
+                    : mode === "forgot"
+                      ? "Send reset link"
+                      : mode === "reset"
+                        ? "Reset password"
+                        : "Continue"}
               <ArrowUpRight size={18} />
             </button>
           </form>
           <div className="auth-links">
             <button
-              onClick={() => {
-                setMode(mode === "login" ? "register" : "login");
-                setMessage("");
-              }}
+              disabled={busy}
+              onClick={() => changeMode(mode === "login" ? "register" : "login")}
             >
               {mode === "login" ? "Create an account" : "Back to sign in"}
             </button>
-            <button onClick={() => setMode("forgot")}>Forgot password?</button>
-            <button onClick={() => setMode("resend")}>
+            {mode !== "forgot" && (
+              <button disabled={busy} onClick={() => changeMode("forgot")}>
+                Forgot password?
+              </button>
+            )}
+            <button disabled={busy} onClick={() => changeMode("resend")}>
               Resend verification
             </button>
           </div>
@@ -760,19 +822,22 @@ function InboxView({
   onRefresh,
   wid,
   boxes,
+  initialMailboxId,
   cfg,
+  owner,
   run,
   onDraft,
   onConnect,
   queueCount,
   onQueue,
+  onMailboxes,
   alertCount,
 }: any) {
   const [messages, setMessages] = useState<any[]>([]),
     [selected, setSelected] = useState<any>(null),
     [q, setQ] = useState(""),
-    [filter, setFilter] = useState(""),
-    [folder, setFolder] = useState(""),
+    [filter, setFilter] = useState(initialMailboxId),
+    [folder, setFolder] = useState(initialMailboxId ? "INBOX" : ""),
     [folders, setFolders] = useState<any[]>([]),
     [page, setPage] = useState(0),
     [busy, setBusy] = useState(false),
@@ -780,15 +845,26 @@ function InboxView({
   const [trashConfirm, setTrashConfirm] = useState<any>(null);
   const [trashing, setTrashing] = useState(false);
   const [trashNotice, setTrashNotice] = useState("");
+  const [trashExecution, setTrashExecution] = useState("");
   const trashSelected = async () => {
     if (!trashConfirm || trashing) return;
     setTrashing(true);
     try {
-      const result = await api("/messages/" + trashConfirm.id + "/trash", "POST", { confirmed: true });
+      if (owner) {
+        const { ruleId, version, destination } = trashConfirm.preview;
+        const result = await api("/automation/" + ruleId + "/trash-execute", "POST", {
+          ids: [trashConfirm.id], version, destination, confirmed: true, approveExact: true,
+        });
+        const outcome = result.results[0];
+        setTrashExecution(outcome.execution_id);
+        setTrashNotice(`Trash execution ${outcome.execution_id} · ${outcome.status}`);
+      } else {
+        const result = await api("/messages/" + trashConfirm.id + "/trash", "POST", { confirmed: true });
+        setTrashNotice(result.message);
+      }
       setSelected(null);
       setTrashConfirm(null);
       setConversation([]);
-      setTrashNotice(result.message);
       await load();
       await onRefresh();
     } finally { setTrashing(false); }
@@ -848,7 +924,6 @@ function InboxView({
     setTrashConfirm(null);
   }, [boxes.map((b: any) => b.id).join(",")]);
   useEffect(() => {
-    setFolder("");
     setFolders([]);
     if (filter)
       void run(async () =>
@@ -920,7 +995,7 @@ function InboxView({
         {checkResults.map(result => <p key={result.email} className={result.failed ? "connection-test-error" : ""}><strong>{result.email}</strong>: {result.message}</p>)}
       </div>}
       <div className="stats">
-        <div>
+        <button onClick={onMailboxes}>
           <span className="stat-icon mint">
             <Inbox />
           </span>
@@ -928,8 +1003,8 @@ function InboxView({
             <strong>{boxes.length}</strong>
             <small>Connected mailboxes{cfg?.demo ? " · demo" : ""}</small>
           </span>
-          <span className="stat-foot">In one place</span>
-        </div>
+          <ArrowUpRight className="stat-arrow" size={20} />
+        </button>
         <button onClick={onQueue}>
           <span className="stat-icon peach">
             <FileCheck />
@@ -954,7 +1029,8 @@ function InboxView({
       <div className="inbox-panel">
         <div className="inbox-toolbar">
           <h3>
-            All messages <span className="count">{messages.length}</span>
+            {boxes.find((b: any) => b.id === filter)?.email ?? "All messages"}{" "}
+            <span className="count">{messages.length}</span>
           </h3>
           <div className="search">
             <Search size={16} />
@@ -973,6 +1049,7 @@ function InboxView({
             value={filter}
             onChange={(e) => {
               setFilter(e.target.value);
+              setFolder("");
               setPage(0);
             }}
           >
@@ -987,9 +1064,13 @@ function InboxView({
             <select
               aria-label="Folder"
               value={folder}
-              onChange={(e) => setFolder(e.target.value)}
+              onChange={(e) => {
+                setFolder(e.target.value);
+                setPage(0);
+              }}
             >
               <option value="">All folders</option>
+              {!folders.some((f) => f.path === "INBOX") && <option value="INBOX">INBOX</option>}
               {folders.map((f) => (
                 <option key={f.path}>{f.path}</option>
               ))}
@@ -1003,7 +1084,14 @@ function InboxView({
             <RefreshCw size={17} />
           </button>
         </div>
-        {trashNotice && <div className="alert success" role="status">{trashNotice}</div>}
+        {trashNotice && <div className="alert success" role="status">
+          {trashNotice}
+          {trashExecution && <button onClick={() => void run(async () => {
+            const execution = await api("/automation/executions/" + trashExecution);
+            setTrashNotice(`Trash execution ${execution.id} · ${execution.state}${execution.reason ? " · " + execution.reason : ""}`);
+            await load();
+          })}>Refresh Trash status</button>}
+        </div>}
         <div className={"inbox-split " + (selected ? "has-selection" : "")}>
           <div className="message-list">
             {busy && <p className="loading">Updating your inbox…</p>}
@@ -1073,7 +1161,13 @@ function InboxView({
                 </div>
                 <div className="reply-actions">
                   {selected.can_delete && <button className="secondary danger" disabled={trashing}
-                    onClick={() => { setTrashConfirm(selected); setTrashNotice(""); }}>
+                    onClick={() => void run(async () => {
+                      setTrashNotice("");
+                      setTrashExecution("");
+                      if (!owner) return setTrashConfirm(selected);
+                      const preview = await api("/messages/" + selected.id + "/trash-preview", "POST", {});
+                      setTrashConfirm({ ...selected, preview });
+                    })}>
                     <Trash2 size={16} /> Delete email
                   </button>}
                 </div>
@@ -1081,9 +1175,13 @@ function InboxView({
                   <div className="alert error" role="alert">
                     <strong>Move this email to Trash?</strong>
                     <p>{trashConfirm.subject} — {trashConfirm.sender}</p>
-                    <p>This moves the email to your provider’s Trash and affects your other email apps. Restore it using your provider’s webmail before its Trash is emptied. Only workspace owners and administrators can delete messages.</p>
-                    <button className="danger" disabled={trashing} onClick={() => void run(trashSelected)}>
-                      {trashing ? "Moving to Trash…" : "Move to Trash"}
+                    {trashConfirm.preview && <p>
+                      {trashConfirm.preview.mailbox} · Message ID {trashConfirm.id} · {trashConfirm.folder}
+                      {" → "}{trashConfirm.preview.destination ?? "Trash destination unavailable"}
+                    </p>}
+                    <p>This moves the email to your provider’s Trash and affects your other email apps.</p>
+                    <button className="danger" disabled={trashing || (owner && !trashConfirm.preview?.destination)} onClick={() => void run(trashSelected)}>
+                      {trashing ? "Queuing…" : owner ? "Approve and move to Trash" : "Move to Trash"}
                     </button>
                     <button disabled={trashing} onClick={() => setTrashConfirm(null)}>Keep email</button>
                   </div>
@@ -1424,7 +1522,7 @@ function DraftModal({ draft, boxes, onClose, onRefresh, onChange, cfg }: any) {
     "Sending",
     "Accepted by mail server",
     "Delivery uncertain",
-  ].includes(draft.status);
+  ].includes(draft.status) || draft.receipt?.queued;
   const update = (key: string, value: any) => {
     setDirty(true);
     setContent({ ...content, [key]: value });
@@ -1457,13 +1555,14 @@ function DraftModal({ draft, boxes, onClose, onRefresh, onChange, cfg }: any) {
   return (
     <Modal
       title="Make it yours."
-      subtitle="Review your reply and every recipient before approving."
+      subtitle="Review the message and every recipient before approving."
       onClose={onClose}
       wide
     >
       <div className="draft-meta">
-        <Badge text={draft.status} />
+        <Badge text={draft.receipt?.queued ? "Queued" : draft.status} />
         <span>Version {draft.version}</span>
+        {draft.connectorId && <span>Connector {draft.connectorId}</span>}
         <span>
           From:{" "}
           <strong>
@@ -1474,6 +1573,30 @@ function DraftModal({ draft, boxes, onClose, onRefresh, onChange, cfg }: any) {
       {localError && (
         <div className="alert error" role="alert">
           {localError}
+        </div>
+      )}
+      {draft.content.inReplyTo && <p>In reply to {draft.content.inReplyTo}</p>}
+      {draft.content.source && <p>
+        {draft.content.action === "forward" ? "Forward of" : "Original thread"}{" "}
+        {draft.content.source.subject} · {draft.content.source.messageId ?? draft.content.source.id}
+      </p>}
+      {draft.receipt?.executionId && (
+        <div>
+          <p>Execution {draft.receipt.executionId}. {draft.receipt.reason}</p>
+          {draft.receipt.evidence && (
+            <ul>
+              <li>SMTP {draft.receipt.evidence.smtp.status.replaceAll("_", " ")}
+                {draft.receipt.evidence.smtp.acceptedCount > 0 &&
+                  ` (${draft.receipt.evidence.smtp.acceptedCount} accepted, ${draft.receipt.evidence.smtp.rejectedCount} rejected)`}
+              </li>
+              <li>Sent copy {draft.receipt.evidence.sent.status.replaceAll("_", " ")}</li>
+              {draft.receipt.evidence.nextSentCheckAt && <li>Sent copy check scheduled</li>}
+              <li>Recipient delivery {draft.receipt.evidence.delivery.status}</li>
+            </ul>
+          )}
+          <button className="secondary" disabled={busy} onClick={() =>
+            void action(async () => onChange(await api("/drafts/" + draft.id)))
+          }>Refresh status</button>
         </div>
       )}
       <fieldset disabled={locked || busy}>
@@ -1577,9 +1700,9 @@ function DraftModal({ draft, boxes, onClose, onRefresh, onChange, cfg }: any) {
             >
               Save changes
             </button>
-            {draft.status !== "Approved" ? (
+            {draft.status !== "Approved" && (
               <button
-                className="primary"
+                className="secondary"
                 disabled={busy || dirty}
                 onClick={() =>
                   void action(async () => {
@@ -1591,30 +1714,32 @@ function DraftModal({ draft, boxes, onClose, onRefresh, onChange, cfg }: any) {
                 }
               >
                 <Check size={17} />
-                Approve this version
+                Approve for review only
               </button>
-            ) : (
+            )}
               <button
                 className="primary"
                 disabled={busy || dirty}
                 onClick={() =>
                   void action(async () => {
-                    await api("/drafts/" + draft.id + "/send", "POST", {});
-                    onClose();
+                    await api("/drafts/" + draft.id + "/approve", "POST", {
+                      version: draft.version,
+                      execute: true,
+                    });
+                    onChange(await api("/drafts/" + draft.id));
                   })
                 }
               >
                 <Send size={17} />
-                {cfg?.demo ? "Simulate sending" : "Queue approved reply"}
+                {cfg?.demo ? "Approve and simulate send" : "Approve and send"}
               </button>
-            )}
           </>
         )}
       </div>
     </Modal>
   );
 }
-function MailboxCard({ b, run, refresh, canManage }: any) {
+function MailboxCard({ b, run, refresh, canManage, onOpenInbox }: any) {
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState("");
   const [checkError, setCheckError] = useState("");
@@ -1693,6 +1818,9 @@ function MailboxCard({ b, run, refresh, canManage }: any) {
         </span>
       </div>
       <div className="card-actions">
+        <button className="primary" onClick={onOpenInbox} aria-label={`View inbox for ${b.email}`}>
+          <Inbox size={15} /> View inbox
+        </button>
         <button className="secondary" disabled={checking || b.demo} aria-busy={checking} onClick={() => void checkNow()}>
           <RefreshCw size={15} />{checking ? "Checking…" : "Check Now"}
         </button>

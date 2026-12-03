@@ -1045,7 +1045,8 @@ footer {
   font-size: 11px;
   color: #667a59;
 }
-.field > span {
+.field > span,
+.field > label {
   font-weight: 600;
 }
 .field small {
@@ -1314,6 +1315,18 @@ fieldset {
 }
 .auth-form .muted {
   margin-bottom: 27px;
+}
+.auth-password {
+  display: flex;
+  gap: 8px;
+}
+.auth-password input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+.auth-password button {
+  flex-shrink: 0;
 }
 .auth-links {
   display: flex;
@@ -1774,3 +1787,30 @@ summary {
 .inbox-page-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .check-all-results { margin-bottom: 20px; }
 .mailbox-card .card-actions { flex-wrap: wrap; gap: 8px; }
+
+.automation-view {
+  display: grid;
+  gap: 16px;
+}
+.automation-view .panel {
+  display: grid;
+  gap: 12px;
+}
+.automation-view .button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.automation-view form,
+.automation-view .automation-rule {
+  display: grid;
+  gap: 8px;
+  padding-block: 12px;
+}
+.automation-view textarea,
+.automation-view pre {
+  display: block;
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

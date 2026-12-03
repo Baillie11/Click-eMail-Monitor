@@ -9,7 +9,7 @@ import { digest, id } from "../server/security.js";
 import { claimMailbox, tick } from "../server/worker.js";
 
 describe.skipIf(!process.env.MYSQL_TEST_URL)(
-  "MariaDB production dialect",
+  "MySQL-compatible production dialect",
   () => {
     let db: DB, box: any, user: string;
     beforeAll(async () => {
@@ -24,6 +24,23 @@ describe.skipIf(!process.env.MYSQL_TEST_URL)(
     }, 30000);
     afterAll(async () => db?.close());
 
+    it("upgrades a version 4 database without backfilling or losing existing mail", async () => {
+      const existing = await one(db, "SELECT id,subject FROM messages LIMIT 1");
+      expect(existing).toBeDefined();
+      // This suite owns its disposable database. Restore the v4 message layout.
+      await db.query("ALTER TABLE messages DROP INDEX messages_incoming, DROP COLUMN incoming_at");
+      await db.query("DELETE FROM migration_versions WHERE version=5");
+      await migrate(db);
+      await migrate(db);
+      expect(await one(db, "SELECT version FROM migration_versions WHERE version=5")).toEqual({ version: 5 });
+      expect(await one(db, "SELECT id,subject,incoming_at FROM messages WHERE id=$1", [existing.id]))
+        .toEqual({ ...existing, incoming_at: null });
+      const index = await db.query(`SELECT COLUMN_NAME FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='messages' AND INDEX_NAME='messages_incoming'
+        ORDER BY SEQ_IN_INDEX`);
+      expect(index.rows.map((row) => row.COLUMN_NAME)).toEqual(["mailbox_id", "incoming_at"]);
+      expect((await db.query("SELECT id FROM automation_rules")).rows).toEqual([]);
+    });
     it("serializes refresh rotation and commits replay revocation", async () => {
       const p = oauthProvider(db);
       const c = await p.clientsStore.registerClient!({redirect_uris:["https://test.example/cb"],token_endpoint_auth_method:"none"} as any);

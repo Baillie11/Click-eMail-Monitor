@@ -1,10 +1,13 @@
+import { hasProtectedFlags } from "./automation-trash.js";
+import { processAutomation, queuePolledTrash, recordIncomingMatches } from "./automation.js";
 import { type DB, one } from "./db.js";
 import { id, safeMailError, HttpError } from "./security.js";
 import { imapClient, smtpClient, parseMessage, compose } from "./providers.js";
-import { matches, approvalHash } from "./mail-service.js";
+import { matches, approvalHash, checkDraftApprovalConnection } from "./mail-service.js";
 import { mailbox, audit } from "./access.js";
 import { syncContacts } from "./contact-sync.js";
 import { config } from "./config.js";
+import { emptySendEvidence, inspectSent, readSendEvidence, reconcileSentCopies, saveSendEvidence } from "./send-evidence.js";
 export async function storeMessage(
   db: DB,
   box: any,
@@ -16,7 +19,7 @@ export async function storeMessage(
   const mid = id();
   const m = await one(
     db,
-    `INSERT INTO messages(id,mailbox_id,folder,uidvalidity,uid,message_id,thread_key,subject,sender,recipients,received_at,unread,body,html,attachments,headers) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(mailbox_id,folder,uidvalidity,uid) DO UPDATE SET unread=excluded.unread RETURNING *`,
+    `INSERT INTO messages(id,mailbox_id,folder,uidvalidity,uid,message_id,thread_key,subject,sender,recipients,received_at,unread,body,html,attachments,headers,protected_flags,incoming_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT(mailbox_id,folder,uidvalidity,uid) DO UPDATE SET unread=excluded.unread,protected_flags=excluded.protected_flags RETURNING *`,
     [
       mid,
       box.id,
@@ -34,6 +37,8 @@ export async function storeMessage(
       message.html,
       JSON.stringify(message.attachments),
       JSON.stringify(message.headers),
+      Boolean(message.protectedFlags),
+      message.incomingAt ?? null,
     ],
   );
   const storedFolder = await one(db, "SELECT special_use FROM folders WHERE mailbox_id=$1 AND path=$2", [box.id, folder]);
@@ -101,7 +106,7 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
         for (const uid of uids) {
           const envelope = await client.fetchOne(
             uid,
-            { size: true, flags: true },
+            { size: true, flags: true, internalDate: true },
             { uid: true },
           );
           if (!envelope) continue;
@@ -116,6 +121,8 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
               await storeMessage(db, box, f.path, validity, uid, {
                 ...msg,
                 unread: !envelope.flags?.has("\\Seen"),
+                protectedFlags: hasProtectedFlags(envelope.flags),
+                incomingAt: envelope.internalDate ? new Date(envelope.internalDate) : undefined,
               });
               imported++;
             }
@@ -142,8 +149,8 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
           )) {
             seen.push(item.uid);
             await db.query(
-              "UPDATE messages SET unread=$1 WHERE mailbox_id=$2 AND folder=$3 AND uidvalidity=$4 AND uid=$5",
-              [!item.flags?.has("\\Seen"), box.id, f.path, validity, item.uid],
+              "UPDATE messages SET unread=$1,protected_flags=$6 WHERE mailbox_id=$2 AND folder=$3 AND uidvalidity=$4 AND uid=$5",
+              [!item.flags?.has("\\Seen"), box.id, f.path, validity, item.uid, hasProtectedFlags(item.flags)],
             );
           }
           const removed = batch.filter((u) => !seen.includes(u));
@@ -177,10 +184,10 @@ export async function claimMailbox(db: DB, owner: string) {
   });
 }
 export async function recoverOutbox(db: DB) {
-  await db.transaction(async (tx) => {
+  const stale = await db.transaction(async (tx) => {
     const stale = (
       await tx.query(
-        `UPDATE outbox SET status='Delivery uncertain',result='Worker stopped during sending. Reconcile with Sent folder before any resend.',completed_at=now() WHERE status='Sending' AND started_at<now()-interval '5 minutes' RETURNING draft_id`,
+        `UPDATE outbox SET status='Delivery uncertain',result='Worker stopped during sending. Reconcile with Sent folder before any resend.',completed_at=now() WHERE status='Sending' AND started_at<now()-interval '5 minutes' RETURNING id,draft_id`,
       )
     ).rows;
     for (const s of stale)
@@ -188,7 +195,17 @@ export async function recoverOutbox(db: DB) {
         `UPDATE drafts SET status='Delivery uncertain' WHERE id=$1`,
         [s.draft_id],
       );
+    return stale;
   });
+  for (const job of stale) {
+    const box = await one(db, "SELECT b.* FROM drafts d JOIN mailboxes b ON b.id=d.mailbox_id WHERE d.id=$1", [job.draft_id]);
+    if (!box || box.demo) continue;
+    const evidence = await readSendEvidence(db, job.id);
+    evidence.messageId ??= `<${job.id}@${box.email.split("@")[1]}>`;
+    evidence.sent = await inspectSent(box, evidence.messageId);
+    evidence.sentChecks++;
+    await saveSendEvidence(db, job.id, evidence);
+  }
 }
 // Fence every sync database operation. An expired/replaced worker may finish a
 // network read but cannot commit stale data after another worker takes the lease.
@@ -219,20 +236,23 @@ export async function sendNext(
   db: DB,
   send?: (box: any, draft: any) => Promise<string>,
 ) {
+  const next = await one(db, "SELECT id,draft_id FROM outbox WHERE status='Approved' ORDER BY id LIMIT 1");
+  if (!next) return;
   const item = await db.transaction(async (tx) => {
+    const d = await one(tx, "SELECT * FROM drafts WHERE id=$1 FOR UPDATE SKIP LOCKED", [next.draft_id]);
+    if (!d) return;
     const o = await one(
       tx,
-      `SELECT * FROM outbox WHERE status='Approved' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`,
+      "SELECT * FROM outbox WHERE id=$1 AND status='Approved' FOR UPDATE",
+      [next.id],
     );
     if (!o) return;
-    const d = await one(tx, "SELECT * FROM drafts WHERE id=$1 FOR UPDATE", [
-      o.draft_id,
-    ]);
     const b = await one(tx, "SELECT * FROM mailboxes WHERE id=$1 FOR UPDATE", [
       d.mailbox_id,
     ]);
     try {
-      await mailbox(tx, d.approved_by, d.mailbox_id, true);
+      const approver = await mailbox(tx, d.approved_by, d.mailbox_id, true);
+      await checkDraftApprovalConnection(tx, d, approver, d.approved_by);
       if (
         o.version !== d.version ||
         o.content_hash !== approvalHash(d) ||
@@ -242,11 +262,11 @@ export async function sendNext(
         throw new Error("Approval is no longer valid.");
     } catch {
       await tx.query(
-        `UPDATE outbox SET status='Failed',result='Approval or mailbox permission is no longer valid.' WHERE id=$1`,
+        `UPDATE outbox SET status='Failed',completed_at=now(),result='Approval or mailbox permission is no longer valid.' WHERE id=$1`,
         [o.id],
       );
       await tx.query(
-        `UPDATE drafts SET status='Needs review',approved_hash=NULL,approved_by=NULL WHERE id=$1`,
+        `UPDATE drafts SET status='Needs review' WHERE id=$1`,
         [d.id],
       );
       return;
@@ -262,15 +282,18 @@ export async function sendNext(
   const { o, d, b } = item;
   let status = "Accepted by mail server",
     result = "";
+  const evidence = emptySendEvidence();
   try {
     if (send) result = await send(b, d);
     else if (b.demo) {
       result = "DEMO: simulated acceptance; no email was sent.";
+      evidence.smtp.status = "simulated";
+      evidence.sent.status = "simulated";
     } else {
       const messageId = `<${o.id}@${b.email.split("@")[1]}>`;
+      evidence.messageId = messageId;
       const raw = await compose(b, d.content, messageId);
       const transport = await smtpClient(b);
-      let accepted = false;
       try {
         const sent = await transport.sendMail({
           envelope: {
@@ -279,48 +302,51 @@ export async function sendNext(
           },
           raw,
         });
-        accepted = sent.accepted.length > 0;
+        evidence.smtp = {
+          status: sent.accepted.length ? sent.rejected.length ? "partially_accepted" : "accepted" : "rejected",
+          acceptedCount: sent.accepted.length,
+          rejectedCount: sent.rejected.length,
+          observedAt: new Date().toISOString(),
+        };
         result = sent.rejected.length
           ? "SMTP accepted some recipients; others were rejected. Reconcile before resending."
           : "Accepted by SMTP server; delivery is not confirmed.";
-        if (!accepted) throw new Error("No recipients accepted.");
+        if (!sent.accepted.length) {
+          status = "Failed";
+          result = "SMTP accepted no recipients.";
+        }
       } finally {
         transport.close();
       }
-      if (!b.settings.serverSavesSent) {
-        try {
-          const client = await imapClient(b);
-          await client.connect();
-          try {
-            const folders = await client.list();
-            const sent = folders.find((f) => f.specialUse === "\\Sent");
-            if (sent) await client.append(sent.path, raw, ["\\Seen"]);
-            else result += " Sent folder not identified; copy not saved.";
-          } finally {
-            await client.logout().catch(() => client.close());
-          }
-        } catch {
-          result +=
-            " Sent copy could not be saved; SMTP acceptance is recorded.";
-        }
+      await saveSendEvidence(db, o.id, evidence);
+      if (evidence.smtp.acceptedCount) {
+        evidence.sent = await inspectSent(b, messageId, b.settings.serverSavesSent ? undefined : raw);
+        evidence.sentChecks++;
       }
     }
   } catch (e: any) {
     const definite =
-      ["EAUTH", "ECONNECTION", "EDNS", "ETLS"].includes(e.code) ||
+      ["EAUTH", "EDNS", "ETLS"].includes(e.code) ||
       Number(e.responseCode) >= 400;
     status = definite ? "Failed" : "Delivery uncertain";
     result = definite
       ? safeMailError(e)
       : "Sending ended without a definitive result. Check the provider Sent folder or logs before creating another reply.";
+    if (evidence.smtp.status === "unknown" && definite)
+      evidence.smtp = { ...evidence.smtp, status: "failed", observedAt: new Date().toISOString() };
+    if (!definite && evidence.messageId) {
+      evidence.sent = await inspectSent(b, evidence.messageId);
+      evidence.sentChecks++;
+    }
   }
   await db.transaction(async (tx) => {
+    await saveSendEvidence(tx, o.id, evidence);
     await tx.query(
       "UPDATE outbox SET status=$1,result=$2,completed_at=now() WHERE id=$3",
       [status, result, o.id],
     );
     await tx.query("UPDATE drafts SET status=$1 WHERE id=$2", [status, d.id]);
-    await audit(tx, b.workspace_id, null, "send." + status, d.id);
+    await audit(tx, b.workspace_id, null, "send." + status, o.id);
   });
 }
 // Manual and scheduled checks share the same lease, heartbeat and failure handling.
@@ -376,12 +402,19 @@ async function runMailboxCheck(db: DB, box: any, owner: string, sync = syncMailb
       );
     }
 }
-export async function tick(db: DB) {
+export async function tick(db: DB, sync = syncMailbox) {
   await recoverOutbox(db);
   await sendNext(db);
+  try { await reconcileSentCopies(db); } catch { console.error("Sent copy reconciliation could not complete."); }
+  try { await processAutomation(db); } catch { console.error("Standing approval worker could not process the queue."); }
   const owner = id(),
     box = await claimMailbox(db, owner);
-  if (box) await runMailboxCheck(db, box, owner);
+  if (box && (await runMailboxCheck(db, box, owner, sync)).ok) {
+    try { await recordIncomingMatches(db, box.id); }
+    catch { console.error("Incoming monitoring could not evaluate this mailbox check."); }
+    try { await queuePolledTrash(db, box.id); }
+    catch { console.error("Trash automation could not evaluate this mailbox check."); }
+  }
   // CRM outages must not prevent mailbox checks or retention cleanup.
   try {
     const result = await syncContacts(db);

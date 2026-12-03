@@ -1,3 +1,4 @@
+import { migrateAutomation, migrateIncomingMonitoring } from "./automation-schema.js";
 import { migrateContactSync } from "./contact-sync.js";
 import { mysqlSchema } from "./mysql-schema.js";
 import type { DB } from "./db.js";
@@ -35,6 +36,28 @@ export async function migrate(db: DB) {
     : "CREATE TABLE IF NOT EXISTS oauth_refresh_tokens(hash text PRIMARY KEY,client_id text NOT NULL,user_id text NOT NULL REFERENCES users ON DELETE CASCADE,resource text NOT NULL,family_id text NOT NULL,access_hash text NOT NULL,expires_at timestamptz NOT NULL,used_at timestamptz)");
   await db.query("INSERT INTO migration_versions(version) VALUES(2) ON CONFLICT DO NOTHING");
   await migrateContactSync(db);
+  await migrateAutomation(db);
+  await migrateIncomingMonitoring(db);
+  const key = db.dialect === "mysql" ? "varchar(64)" : "text";
+  const time = db.dialect === "mysql" ? "datetime(3)" : "timestamptz";
+  const options = db.dialect === "mysql" ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : "";
+  await db.query(`CREATE TABLE IF NOT EXISTS draft_connections(
+    draft_id ${key} PRIMARY KEY, workspace_id ${key} NOT NULL,
+    client_id ${key} NOT NULL, family_id ${key} NOT NULL,
+    FOREIGN KEY (draft_id) REFERENCES drafts(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS send_evidence(
+    execution_id ${key} PRIMARY KEY, evidence text NOT NULL, next_check ${time},
+    FOREIGN KEY (execution_id) REFERENCES outbox(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS send_receipt_history(
+    execution_id ${key} PRIMARY KEY, draft_id ${key} NOT NULL, receipt text NOT NULL,
+    FOREIGN KEY (draft_id) REFERENCES drafts(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS move_evidence(
+    execution_id ${key} PRIMARY KEY, evidence text NOT NULL,
+    FOREIGN KEY (execution_id) REFERENCES automation_jobs(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS automation_send_evidence(
+    execution_id ${key} PRIMARY KEY, evidence text NOT NULL,
+    FOREIGN KEY (execution_id) REFERENCES automation_jobs(id) ON DELETE CASCADE)${options}`);
+  await db.query("INSERT INTO migration_versions(version) VALUES(6) ON CONFLICT DO NOTHING");
   await db.query("INSERT INTO migration_versions(version) VALUES(3) ON CONFLICT DO NOTHING");
   if (db.dialect === "mysql") {
     const indexes = await db.query(

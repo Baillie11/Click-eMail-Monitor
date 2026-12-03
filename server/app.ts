@@ -1,3 +1,4 @@
+import { mountBookingWebhook, mountAutomationDashboard } from "./automation-http.js";
 import { trashMessage } from "./message-actions.js";
 import express from "express";
 import cookieParser from "cookie-parser";
@@ -64,6 +65,7 @@ export function createApp(db: DB) {
       },
     }),
   );
+  mountBookingWebhook(app, db);
   app.use(express.json({ limit: "8mb" }));
   app.use(cookieParser());
   app.use(loadSession(db));
@@ -101,6 +103,7 @@ export function createApp(db: DB) {
   const oauth = mountOAuth(app, db);
   mountMcp(app, db, oauth);
   app.use("/api", requireUser, requireCsrf);
+  mountAutomationDashboard(app, db);
   app.get("/api/me", async (req, res) => {
     const user = await one(db, "SELECT id,email,name FROM users WHERE id=$1", [
       req.userId,
@@ -331,6 +334,7 @@ export function createApp(db: DB) {
         req.userId!,
         req.params.id,
         z.number().int().parse(req.body.version),
+        z.boolean().optional().parse(req.body.execute),
       ),
     ),
   );

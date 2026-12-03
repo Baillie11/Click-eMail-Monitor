@@ -7,7 +7,11 @@ import { seed } from "../server/seed.js";
 import { config } from "../server/config.js";
 import { storeMessage } from "../server/worker.js";
 import { listMessages } from "../server/mail-service.js";
-import { trashMessage } from "../server/message-actions.js";
+import {
+  createEmailFolder,
+  moveEmail,
+  trashMessage,
+} from "../server/message-actions.js";
 import { createApp, errorHandler } from "../server/app.js";
 import { id } from "../server/security.js";
 let db: DB,
@@ -58,20 +62,56 @@ function client() {
     capabilities: new Map([["MOVE", true]]),
     mailbox: { uidValidity: 1n },
     getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
-    fetchOne: vi
-      .fn()
-      .mockResolvedValue({
-        uid: message.uid,
-        envelope: { messageId: message.message_id },
-      }),
-    messageMove: vi
-      .fn()
-      .mockResolvedValue({
-        uidValidity: 2n,
-        uidMap: new Map([[Number(message.uid), Number(message.uid) + 1000]]),
-      }),
+    fetchOne: vi.fn().mockResolvedValue({
+      uid: message.uid,
+      envelope: { messageId: message.message_id },
+    }),
+    messageMove: vi.fn().mockResolvedValue({
+      uidValidity: 2n,
+      uidMap: new Map([[Number(message.uid), Number(message.uid) + 1000]]),
+    }),
   };
 }
+it("creates a provider folder and moves exactly one message to its returned path", async () => {
+  const path = "INBOX.Project Mail";
+  const c = {
+    ...client(),
+    mailboxCreate: vi.fn().mockResolvedValue({ path, created: true }),
+  };
+  c.list.mockResolvedValue([{ path, flags: new Set() }] as any);
+  const makeClient = async () => c as any;
+  const folder = await createEmailFolder(
+    db,
+    user,
+    box.id,
+    "Project Mail",
+    makeClient,
+  );
+  expect(c.mailboxCreate).toHaveBeenCalledWith(["Project Mail"]);
+  expect(folder).toEqual({
+    mailboxId: box.id,
+    path,
+    created: true,
+    demo: false,
+  });
+  await expect(
+    moveEmail(db, user, message.id, { ...folder, mailboxId: id() }, makeClient),
+  ).rejects.toThrow("message's mailbox");
+  expect(c.messageMove).not.toHaveBeenCalled();
+  await expect(
+    moveEmail(db, user, message.id, folder, makeClient),
+  ).resolves.toMatchObject({ ok: true, destination: path });
+  expect(c.messageMove).toHaveBeenCalledExactlyOnceWith(
+    String(message.uid),
+    path,
+    { uid: true },
+  );
+  expect(
+    await listMessages(db, user, { mailboxId: box.id, folder: path }),
+  ).toEqual(
+    expect.arrayContaining([expect.objectContaining({ id: message.id })]),
+  );
+});
 it("moves exactly one UID, updates local identity and hides Trash from default search", async () => {
   const c = client();
   const result = await trashMessage(db, user, message.id, async () => c as any);

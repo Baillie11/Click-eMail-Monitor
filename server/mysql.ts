@@ -164,7 +164,7 @@ export function mysql(url: string): DB {
             if (s.startsWith("UPDATE outbox SET status='Delivery uncertain'")) {
               const where = mutation.slice(mutation.indexOf(" WHERE "));
               const r = await tx.query<T>(
-                "SELECT draft_id FROM outbox" + where + " FOR UPDATE",
+                "SELECT id,draft_id FROM outbox" + where + " FOR UPDATE",
                 values,
               );
               await tx.query(mutation, values);
