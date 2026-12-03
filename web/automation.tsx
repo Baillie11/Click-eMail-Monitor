@@ -210,6 +210,7 @@ export function AutomationView({ workspaceId, owner, boxes, api, run, initialMai
   return (
     <section className="automation-view">
       <h2>Automation &amp; Permissions</h2>
+      <AutomationBriefing key={workspaceId} workspaceId={workspaceId} api={api} />
       <p>
         Standing permissions apply to a single mailbox and version. Manual
         drafts can still be reviewed in the send queue.
@@ -921,11 +922,10 @@ type Briefing = {
   lastCheck?: string;
   nextCheck?: string;
 };
-export function AutomationBriefing({
+function AutomationBriefing({
   workspaceId,
   api,
-  onOpen,
-}: Pick<Props, "workspaceId" | "api"> & { onOpen: () => void }) {
+}: Pick<Props, "workspaceId" | "api">) {
   const [summary, setSummary] = useState<Briefing>();
   useEffect(() => {
     let current = true;
@@ -966,7 +966,7 @@ export function AutomationBriefing({
       className="panel automation-briefing"
       aria-label="Automation summary"
     >
-      <button onClick={onOpen}>Automation &amp; Permissions</button>
+      <h3>Workspace activity summary</h3>
       <p>
         Past 24 hours · {count("sent", "send") + count("sent", "forward")} sent
         · {count("sent", "reply")} replied · {count("moved_to_trash")} trashed ·{" "}

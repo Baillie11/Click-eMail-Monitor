@@ -1,4 +1,4 @@
-import { AutomationView, AutomationBriefing } from "./automation.js";
+import { AutomationView } from "./automation.js";
 import React, { useState, useEffect, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -320,7 +320,6 @@ function App() {
           )}
           {view === "inbox" && (
             <>
-              <AutomationBriefing key={wid} workspaceId={wid} api={api} onOpen={() => setView("automation")} />
               <InboxView
                 key={wid + ":" + inboxMailbox}
                 onRefresh={refresh}
