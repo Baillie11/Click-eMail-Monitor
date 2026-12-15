@@ -496,6 +496,23 @@ main {
   flex: 1;
   white-space: nowrap;
 }
+.folder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.folder-actions label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.reader-folder-actions {
+  padding-inline: 0;
+}
 .count {
   display: inline-flex;
   padding: 2px 6px;
@@ -537,6 +554,88 @@ main {
 .message-list {
   border-right: 1px solid var(--line);
   min-width: 0;
+}
+.bulk-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.bulk-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bulk-toolbar input,
+.bulk-row > input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: #38654b;
+}
+.bulk-row {
+  display: flex;
+  align-items: center;
+}
+.bulk-row > input {
+  margin: 0 0 0 16px;
+}
+.bulk-row > button {
+  flex: 1;
+  min-width: 0;
+}
+.has-row-trash {
+  position: relative;
+}
+.has-row-trash .message-row {
+  padding-inline-end: 60px;
+}
+.has-row-trash .unread-dot {
+  right: 49px;
+}
+.message-trash {
+  position: absolute;
+  inset-inline-end: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  color: #864039;
+}
+.message-trash:hover,
+.message-trash:focus-visible {
+  background: #faece7;
+}
+@media (hover: hover) and (pointer: fine) {
+  .message-trash {
+    opacity: 0;
+  }
+  .bulk-row:hover .message-trash,
+  .bulk-row:focus-within .message-trash,
+  .message-trash[aria-busy="true"] {
+    opacity: 1;
+  }
+}
+.bulk-results,
+.bulk-confirm {
+  margin: 12px 16px;
+}
+.bulk-results summary {
+  cursor: pointer;
+}
+.bulk-confirm button {
+  margin: 0 8px 4px 0;
+}
+.bulk-send-list {
+  display: grid;
+  gap: 12px;
+  padding-inline-start: 24px;
+  overflow-wrap: anywhere;
 }
 .message-row {
   width: 100%;
@@ -1327,6 +1426,9 @@ fieldset {
 }
 .auth-password button {
   flex-shrink: 0;
+}
+.auth-google {
+  margin-top: 12px;
 }
 .auth-links {
   display: flex;

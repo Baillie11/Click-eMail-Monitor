@@ -1,3 +1,4 @@
+import { backfillOptOuts } from "./outreach-policy.js";
 import { migrateAutomation, migrateIncomingMonitoring } from "./automation-schema.js";
 import { migrateContactSync } from "./contact-sync.js";
 import { mysqlSchema } from "./mysql-schema.js";
@@ -41,6 +42,10 @@ export async function migrate(db: DB) {
   const key = db.dialect === "mysql" ? "varchar(64)" : "text";
   const time = db.dialect === "mysql" ? "datetime(3)" : "timestamptz";
   const options = db.dialect === "mysql" ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : "";
+  await db.query(`CREATE TABLE IF NOT EXISTS google_identities(
+    subject ${db.dialect === "mysql" ? "varchar(255)" : "text"} PRIMARY KEY,
+    user_id ${key} NOT NULL UNIQUE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)${options}`);
   await db.query(`CREATE TABLE IF NOT EXISTS draft_connections(
     draft_id ${key} PRIMARY KEY, workspace_id ${key} NOT NULL,
     client_id ${key} NOT NULL, family_id ${key} NOT NULL,
@@ -58,6 +63,36 @@ export async function migrate(db: DB) {
     execution_id ${key} PRIMARY KEY, evidence text NOT NULL,
     FOREIGN KEY (execution_id) REFERENCES automation_jobs(id) ON DELETE CASCADE)${options}`);
   await db.query("INSERT INTO migration_versions(version) VALUES(6) ON CONFLICT DO NOTHING");
+  await db.query(`CREATE TABLE IF NOT EXISTS outreach_approvals(
+    execution_id ${key} PRIMARY KEY, draft_id ${key} NOT NULL, evidence text NOT NULL,
+    FOREIGN KEY (draft_id) REFERENCES drafts(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS outreach_register_rows(
+    target_id ${key} NOT NULL, execution_id ${key} NOT NULL, row_number int NOT NULL, synced_at ${time},
+    PRIMARY KEY(target_id,execution_id), UNIQUE(target_id,row_number),
+    FOREIGN KEY (execution_id) REFERENCES outreach_approvals(execution_id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS outreach_opt_outs(
+    workspace_id ${key} NOT NULL, recipient_key ${key} NOT NULL, recipient text NOT NULL,
+    recorded_by ${key} NOT NULL, recorded_at ${time} NOT NULL DEFAULT now(),
+    PRIMARY KEY(workspace_id,recipient_key),
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mailbox_coverage(
+    mailbox_id ${key} PRIMARY KEY, checked_at ${time} NOT NULL, report text NOT NULL,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS draft_requests(
+    request_key ${key} PRIMARY KEY, request_hash ${key} NOT NULL, draft_id ${key} NOT NULL,
+    FOREIGN KEY (draft_id) REFERENCES drafts(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS recipient_bounces(
+    execution_id ${key} NOT NULL, recipient_key ${key} NOT NULL, recipient text NOT NULL,
+    report_id ${key} NOT NULL, observed_at ${time} NOT NULL DEFAULT now(),
+    PRIMARY KEY(execution_id,recipient_key),
+    FOREIGN KEY (execution_id) REFERENCES outbox(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS folder_requests(
+    id ${key} PRIMARY KEY, mailbox_id ${key} NOT NULL, owner_id ${key} NOT NULL,
+    name text NOT NULL, confirmed_path text, confirmed_at ${time},
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE)${options}`);
+  await backfillOptOuts(db);
+  await db.query("INSERT INTO migration_versions(version) VALUES(9) ON CONFLICT DO NOTHING");
+  await db.query("INSERT INTO migration_versions(version) VALUES(7) ON CONFLICT DO NOTHING");
   await db.query("INSERT INTO migration_versions(version) VALUES(3) ON CONFLICT DO NOTHING");
   if (db.dialect === "mysql") {
     const indexes = await db.query(

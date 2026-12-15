@@ -7,10 +7,10 @@ an outbox row. The connector's `get_send_status` only queried outbox rows, so an
 empty response carried no approval state. The worker polls outbox rows. SMTP
 and Sent were downstream of the missing queue operation.
 
-The dashboard now offers **Approve and send** and **Approve for review only**.
-The first stores approval and queues the outbox row in one transaction. The
-second preserves the two-step flow. Refresh the draft to see the execution ID
-and result. The connector can read the same receipt with `get_reply_draft` or
+For connector drafts, **Approve and send** stores approval and queues the
+outbox row in one transaction. Dashboard-created drafts also offer
+**Approve for review only**. The connector can follow the send using the
+original draft ID with `get_send_status` or the execution ID with
 `get_send_execution`. Existing `get_send_status` responses remain arrays and
 include the execution ID, processing timestamps and structured receipt for
 existing rows. If a draft is edited before dispatch or after a definite
@@ -31,7 +31,9 @@ The connector's `delete_email` and `move_email` tools return an inactive exact
 proposal and a dashboard review link. The preview identifies the mailbox,
 message ID, source and destination. **Approve and move to Trash** or
 **Approve and move** records the owner decision and queues the job in the same
-transaction. The per-message result supplies the execution ID. Use the
+transaction. The per-message result supplies the execution ID. The connector
+can use the original rule ID with `get_rule_approval_status` to retrieve the
+execution receipt. Use the
 execution view to restore a verified Trash move to its original folder.
 Repeated requests for the same approved move or restore return its receipt.
 Standing criteria remain a separate option.

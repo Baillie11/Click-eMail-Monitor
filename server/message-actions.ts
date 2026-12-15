@@ -2,7 +2,9 @@ import { type DB, one } from "./db.js";
 import { mailbox, workspace, audit } from "./access.js";
 import { readMessage } from "./mail-service.js";
 import { imapClient } from "./providers.js";
-import { HttpError, id } from "./security.js";
+import { config } from "./config.js";
+import { HttpError, id, digest } from "./security.js";
+import { isPuzzlePathBooking } from "./automation-trash.js";
 
 async function withMailboxLease<T>(
   db: DB,
@@ -52,7 +54,7 @@ async function withMailboxLease<T>(
   try {
     await workspace(db, user, box.workspace_id, true);
     if (!box.demo) {
-      client = await makeClient(box);
+      client = await makeClient(box, db);
       await client.connect();
     }
     return await operation(box, owner, client);
@@ -77,6 +79,29 @@ async function assertMailboxLease(db: DB, mailboxId: string, owner: string) {
       409,
       "The mailbox operation expired. Please try again.",
     );
+}
+
+export async function folderRequest(db: DB, user: string, mailboxId: string, name: string) {
+  const box = await mailbox(db, user, mailboxId);
+  if (box.role !== "owner") throw new HttpError(403, "Connect as the workspace owner.");
+  if (/\p{Cc}/u.test(name)) throw new HttpError(400, "Invalid folder name.");
+  const requestId = digest(JSON.stringify([user, mailboxId, name]));
+  await db.query("INSERT INTO folder_requests(id,mailbox_id,owner_id,name) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+    [requestId, mailboxId, user, name]);
+  return getFolderRequest(db, user, requestId);
+}
+
+export async function getFolderRequest(db: DB, user: string, requestId: string) {
+  const row = await one(db, "SELECT * FROM folder_requests WHERE id=$1 AND owner_id=$2", [requestId, user]);
+  if (!row) throw new HttpError(404, "Folder request unavailable.");
+  const box = await mailbox(db, user, row.mailbox_id);
+  if (box.role !== "owner") throw new HttpError(403, "Owner approval required.");
+  return {
+    requestId, mailboxId: box.id, mailbox: box.email, name: row.name, path: row.confirmed_path,
+    confirmedAt: row.confirmed_at,
+    status: row.confirmed_path ? box.demo ? "simulated" : "provider_verified" : "waiting_for_approval",
+    approvalUrl: config.origin + "/?folderRequest=" + requestId,
+  };
 }
 
 export function createEmailFolder(
@@ -105,8 +130,22 @@ export function createEmailFolder(
             409,
             "The provider did not confirm a selectable folder. Check your webmail.",
           );
-        if (result.created)
-          await audit(db, box.workspace_id, user, "folder.created", box.id);
+        const status = await client.status(entry.path, { uidValidity: true });
+        if (!status || !status.uidValidity)
+          throw new HttpError(
+            409,
+            "The provider could not read the folder. Refresh the mailbox before retrying.",
+          );
+        const uidValidity = String(status.uidValidity);
+        await db.transaction(async (tx) => {
+          await assertMailboxLease(tx, box.id, owner);
+          await tx.query(
+            "INSERT INTO folders(mailbox_id,path,special_use,uidvalidity) VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,path) DO NOTHING",
+            [box.id, entry.path, entry.specialUse || null, uidValidity],
+          );
+          if (result.created)
+            await audit(tx, box.workspace_id, user, "folder.created", box.id);
+        });
         return {
           mailboxId,
           path: entry.path,
@@ -151,6 +190,8 @@ export async function moveEmail(
   makeClient = imapClient,
 ) {
   const original = await readMessage(db, user, messageId);
+  if (isPuzzlePathBooking(original))
+    throw new HttpError(409, "Protected messages cannot be moved to Trash.");
   if (folder && folder.mailboxId !== original.mailbox_id)
     throw new HttpError(
       409,
@@ -163,6 +204,8 @@ export async function moveEmail(
     makeClient,
     async (box, owner, client) => {
       const message = await readMessage(db, user, messageId);
+      if (isPuzzlePathBooking(message))
+        throw new HttpError(409, "Protected messages cannot be moved to Trash.");
       let destination = folder?.path ?? "Trash";
       let specialUse: string | null = folder ? null : "\\Trash";
       let validity = "demo-trash";
@@ -216,7 +259,7 @@ export async function moveEmail(
             { uid: true },
           );
           if (
-            !current ||
+            !current || Number(current.uid) !== Number(message.uid) ||
             (message.message_id &&
               current.envelope?.messageId !== message.message_id)
           )
@@ -239,6 +282,19 @@ export async function moveEmail(
           uid = Number(moved.uidMap?.get(Number(message.uid)) || 0);
         } finally {
           lock.release();
+        }
+        const uncertain = new HttpError(409, "Move outcome unknown. Refresh and check the provider before retrying.");
+        if (!uid || !validity) throw uncertain;
+        const destinationLock = await client.getMailboxLock(destination).catch(() => { throw uncertain; });
+        try {
+          if (!client.mailbox || String(client.mailbox.uidValidity) !== validity) throw uncertain;
+          const copy = await client.fetchOne(uid, { uid: true, envelope: true }, { uid: true });
+          if (!copy || copy.uid !== uid || (message.message_id && copy.envelope?.messageId !== message.message_id))
+            throw uncertain;
+        } catch {
+          throw uncertain;
+        } finally {
+          destinationLock.release();
         }
       } else {
         if (folder) {
@@ -288,23 +344,19 @@ export async function moveEmail(
             409,
             "The mailbox operation expired. Check the destination in webmail and refresh this mailbox before retrying.",
           );
-        if (uid && validity) {
-          await tx.query(
-            "UPDATE messages SET folder=$1,uidvalidity=$2,uid=$3 WHERE id=$4",
-            [destination, validity, uid, message.id],
-          );
-          await tx.query(
-            "INSERT INTO folders(mailbox_id,path,special_use,uidvalidity) VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,path) DO NOTHING",
-            [box.id, destination, specialUse, validity],
-          );
-          await tx.query(
-            "UPDATE folders SET special_use=$1 WHERE mailbox_id=$2 AND path=$3",
-            [specialUse, box.id, destination],
-          );
-        } else {
-          // UID mapping is optional in IMAP: the next sync imports the destination copy.
-          await tx.query("DELETE FROM messages WHERE id=$1", [message.id]);
-        }
+
+        await tx.query(
+          "UPDATE messages SET folder=$1,uidvalidity=$2,uid=$3 WHERE id=$4",
+          [destination, validity, uid, message.id],
+        );
+        await tx.query(
+          "INSERT INTO folders(mailbox_id,path,special_use,uidvalidity) VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,path) DO NOTHING",
+          [box.id, destination, specialUse, validity],
+        );
+        await tx.query(
+          "UPDATE folders SET special_use=$1 WHERE mailbox_id=$2 AND path=$3",
+          [specialUse, box.id, destination],
+        );
         if (!folder)
           await tx.query("DELETE FROM alerts WHERE message_id=$1", [
             message.id,

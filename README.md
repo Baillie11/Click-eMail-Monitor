@@ -36,6 +36,12 @@ For production set `NODE_ENV=production`, an HTTPS origin, and `DEMO_MODE=false`
 
 `npm run dev` watches server source; use `npm run build` after frontend edits. This deliberately serves built frontend assets from the same origin as the API, avoiding cross-origin cookies and credentials.
 
+## Google sign-in
+
+1. In Google Cloud, configure the OAuth consent screen and create an OAuth client of type **Web application**. Add the exact deployed `APP_ORIGIN` followed by `/api/auth/google/callback` as an authorized redirect URI. For the default local setup, use `http://localhost:3100/api/auth/google/callback`. If the consent screen is in Testing, add the Google accounts that will test it. [Google OpenID Connect setup](https://developers.google.com/identity/openid-connect/openid-connect)
+2. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the CMM web service, run the database migration, and restart the service. CMM requests the `openid`, `email`, and `profile` scopes for sign-in.
+3. Existing users can sign in with their password and choose **Settings → Link Google account**. New users with Gmail or Google Workspace accounts can use **Sign in with Google** to create a CMM workspace. Users with other addresses can register, verify their email, and then link Google.
+
 ## What is implemented
 
 - Public registration, email verification, sign-in, password recovery, session revocation, workspace invitations, roles and explicit member mailbox grants.
@@ -82,7 +88,14 @@ No licence is currently granted for reuse or redistribution. The repository owne
 
 ### Check for new mail manually
 
-Open **Mailboxes** and select **Check Now** for the mailbox you want to update. The button shows progress, then the number of messages imported or an error. This also works for a paused mailbox without resuming its scheduled checks. The separate **Test connection** button only checks authentication. New hosted accounts use one **Other email (IMAP/SMTP)** setup form for OrangeHost, VentraIP and other compatible providers. Native Gmail and Outlook/Hotmail sign-in is not implemented.
+Open **Mailboxes** and select **Check Now** for the mailbox you want to update. The button shows progress, then the number of messages imported or an error. This also works for a paused mailbox without resuming its scheduled checks. The separate **Test connection** button only checks authentication. OrangeHost, VentraIP and other compatible providers use the **Other email (IMAP/SMTP)** setup form.
+
+### Connect a personal Hotmail or Outlook.com mailbox
+
+1. In Microsoft Entra, register an app that supports personal Microsoft accounts. Add a **Web** redirect URI using your configured `APP_ORIGIN` followed by `/api/mailboxes/microsoft/callback`. CMM requests delegated Outlook IMAP and SMTP access and `offline_access` so scheduled checks can continue. [Microsoft app registration](https://learn.microsoft.com/en-us/graph/auth-register-app-v2) · [Microsoft mail OAuth scopes](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth)
+2. Configure the app's Application (client) ID as `MICROSOFT_CLIENT_ID` and the client secret **value** as `MICROSOFT_CLIENT_SECRET` for both the web service and worker. Restart both services after deploying the updated build.
+3. In Outlook.com, enable IMAP under **Settings → Mail → Forwarding and IMAP**. In CMM, open **Mailboxes → Connect mailbox**, enter your email address, and select **Sign in with Microsoft**. Choose the same Microsoft account and approve access. [Outlook.com IMAP settings](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com)
+4. Select **Check Now** to import mail immediately. To renew a revoked connection, repeat sign-in with the existing address in the same workspace. CMM replaces the credentials on the existing mailbox and keeps its imported mail and settings.
 
 On the **Inbox**, **Check All Now** checks every live mailbox visible to you in the current workspace, regardless of the Inbox filter. Checks run one at a time, show a result per mailbox, continue after individual errors, and refresh the Inbox when finished. Paused mailboxes receive a one-off check without resuming monitoring. Demo mailboxes are skipped. Keep the Inbox open until the checks finish.
 

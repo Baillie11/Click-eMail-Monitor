@@ -1,13 +1,16 @@
+import { requiresOutreach } from "./outreach-policy.js";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB, one } from "./db.js";
 import { mailbox, audit, visibleMailboxes } from "./access.js";
 import { id, digest, HttpError } from "./security.js";
 import { config } from "./config.js";
+import { draftAttachmentBase64Limit, draftAttachmentLimitBytes, draftAttachmentLimitMiB } from "./draft-attachment-limits.js";
 import { emptySendEvidence, readSendEvidence } from "./send-evidence.js";
 
 export type DraftConnector = { clientId: string; tokenHash: string };
 
-async function connectorFamily(db: DB, user: string, connector: DraftConnector) {
+export async function connectorFamily(db: DB, user: string, connector: DraftConnector) {
   const connection = await one(db, `SELECT COALESCE(r.family_id,t.hash) AS family_id FROM oauth_tokens t
     LEFT JOIN oauth_refresh_tokens r ON t.hash=r.access_hash AND r.used_at IS NULL AND r.expires_at>now()
     WHERE t.hash=$1 AND t.user_id=$2 AND t.client_id=$3 AND t.resource=$4
@@ -37,6 +40,7 @@ export async function checkDraftApprovalConnection(db: DB, draft: any, box: any,
 const email = z.string().email().max(254);
 export const contentSchema = z
   .object({
+    purpose: z.enum(["marketing", "job_application"]).optional(),
     to: z.array(email).min(1).max(30),
     cc: z.array(email).max(30).default([]),
     bcc: z.array(email).max(30).default([]),
@@ -53,11 +57,11 @@ export const contentSchema = z
             .min(1)
             .max(200)
             .refine((x) => !/[\r\n/\\]/.test(x)),
-          contentType: z.string().max(100),
+          contentType: z.string().max(100).regex(/^[\w.+-]+\/[\w.+-]+$/),
           base64: z
             .string()
-            .max(7_000_000)
-            .refine((x) => /^[A-Za-z0-9+/]*={0,2}$/.test(x)),
+            .max(draftAttachmentBase64Limit)
+            .refine((x) => x.length > 0 && Buffer.from(x, "base64").toString("base64") === x),
         }),
       )
       .max(5)
@@ -69,8 +73,8 @@ export const contentSchema = z
         (n, a) => n + Buffer.from(a.base64, "base64").length,
         0,
       ) <=
-      5 * 1024 * 1024,
-    "Attachments must total at most 5 MB.",
+      draftAttachmentLimitBytes,
+    `Attachments must total at most ${draftAttachmentLimitMiB} MB.`,
   );
 export const ruleSchema = z.object({
   sender: z.string().max(254).optional(),
@@ -95,6 +99,7 @@ export function matches(criteria: any, message: any) {
   );
 }
 export async function listMessages(db: DB, user: string, options: any = {}) {
+  const folderView = ["inbox", "sent"].includes(options.folderView) ? options.folderView : null;
   const boxes = (await db.query(visibleMailboxes, [user])).rows
     .filter(
       (x) => !options.workspaceId || x.workspace_id === options.workspaceId,
@@ -103,7 +108,20 @@ export async function listMessages(db: DB, user: string, options: any = {}) {
   if (options.mailboxId) await mailbox(db, user, options.mailboxId);
   return (
     await db.query(
-      `SELECT id,mailbox_id,folder,subject,sender,recipients,received_at,unread,thread_key,attachments,left(body,180) AS preview FROM messages WHERE ($3::text IS NOT NULL OR NOT EXISTS(SELECT 1 FROM folders tf WHERE tf.mailbox_id=messages.mailbox_id AND tf.path=messages.folder AND tf.special_use=$6)) AND mailbox_id=ANY($1::text[]) AND ($2::text IS NULL OR mailbox_id=$2) AND ($3::text IS NULL OR folder=$3) AND ($4::text IS NULL OR subject ILIKE '%'||$4||'%' OR sender ILIKE '%'||$4||'%' OR body ILIKE '%'||$4||'%') ORDER BY received_at DESC,id LIMIT 40 OFFSET $5`,
+      `SELECT * FROM (
+       SELECT id,mailbox_id,folder,subject,sender,recipients,received_at,unread,thread_key,attachments,left(body,180) AS preview,
+       ROW_NUMBER() OVER (PARTITION BY CASE WHEN $2::text IS NULL AND message_id IS NOT NULL AND message_id<>''
+         THEN message_id ELSE id END, sender, subject ORDER BY received_at DESC,id) AS copy_rank,
+       EXISTS(SELECT 1 FROM folders tf WHERE tf.mailbox_id=messages.mailbox_id AND tf.path=messages.folder AND tf.special_use=$6) AS in_trash
+       FROM messages
+       WHERE ($3::text IS NOT NULL OR NOT EXISTS(SELECT 1 FROM folders tf WHERE tf.mailbox_id=messages.mailbox_id AND tf.path=messages.folder AND tf.special_use=$6))
+       AND mailbox_id=ANY($1::text[])
+       AND ($2::text IS NULL OR mailbox_id=$2)
+       AND ($3::text IS NULL OR folder=$3)
+       AND ($7::text IS NULL OR ($7='inbox' AND UPPER(folder)='INBOX')
+         OR ($7='sent' AND EXISTS(SELECT 1 FROM folders sf WHERE sf.mailbox_id=messages.mailbox_id AND sf.path=messages.folder AND sf.special_use=$8)))
+       AND ($4::text IS NULL OR subject ILIKE '%'||$4||'%' OR sender ILIKE '%'||$4||'%' OR body ILIKE '%'||$4||'%')
+       ) ranked WHERE copy_rank=1 ORDER BY received_at DESC,id LIMIT 40 OFFSET $5`,
       [
         boxes,
         options.mailboxId || null,
@@ -111,6 +129,8 @@ export async function listMessages(db: DB, user: string, options: any = {}) {
         options.q || null,
         Math.max(0, Number(options.page) || 0) * 40,
         "\\Trash",
+        folderView,
+        "\\Sent",
       ],
     )
   ).rows;
@@ -134,9 +154,105 @@ export async function getDraft(db: DB, user: string, did: string, connector?: Dr
     throw new HttpError(403, "This draft belongs to another connector connection.");
   return { ...d, connectorId: connection?.client_id ?? null, receipt: await draftReceipt(db, d) };
 }
+
+export function draftReviewLink(draftId: string) {
+  return config.origin + "/?draft=" + encodeURIComponent(draftId);
+}
+
+export function draftSaveReceipt(draft: Awaited<ReturnType<typeof getDraft>>) {
+  return {
+    id: draft.id,
+    draftId: draft.id,
+    mailboxId: draft.mailbox_id,
+    status: draft.status,
+    saved: true,
+    review: { ...draft.receipt.review, body: draft.content.body },
+    version: draft.version,
+    approvalUrl: draftReviewLink(draft.id),
+    receipt: draft.receipt,
+  };
+}
+
+export function recipientMatch(db: DB, column: "d.content" | "m.recipients", recipient: string) {
+  const matches = ["to", "cc", "bcc"].map((field) => {
+    if (db.dialect === "mysql") {
+      return column === "d.content"
+        ? `JSON_CONTAINS(LOWER(JSON_EXTRACT(${column}, '$.${field}')), JSON_QUOTE(${recipient}))`
+        : `EXISTS (SELECT 1 FROM JSON_TABLE(${column}, '$.${field}[*]'
+             COLUMNS(address VARCHAR(320) PATH '$.address')) AS r WHERE BINARY LOWER(r.address)=${recipient})`;
+    }
+    return column === "d.content"
+      ? `EXISTS (SELECT 1 FROM jsonb_array_elements_text(${column}->'${field}') AS r(email) WHERE LOWER(r.email)=${recipient})`
+      : `EXISTS (SELECT 1 FROM jsonb_array_elements(${column}->'${field}') AS r(contact) WHERE LOWER(r.contact->>'address')=${recipient})`;
+  });
+  return "(" + matches.join(" OR ") + ")";
+}
+
+export async function listPendingDrafts(
+  db: DB,
+  user: string,
+  connector: DraftConnector,
+  filters: { mailboxId?: string; recipient?: string; limit: number; offset: number; includeOutstanding?: boolean },
+) {
+  if (filters.mailboxId) await mailbox(db, user, filters.mailboxId, true);
+  const family = await connectorFamily(db, user, connector);
+  const values: unknown[] = [user, connector.clientId, family];
+  const conditions = [
+    filters.includeOutstanding
+      ? "d.status IN ('Needs review','Approved','Sending','Failed','Delivery uncertain')"
+      : "d.status='Needs review'",
+    "d.mailbox_id IN (SELECT permitted.id FROM (" + visibleMailboxes + ") permitted WHERE permitted.can_send)",
+    "(c.draft_id IS NULL OR (d.author_id=$1 AND c.client_id=$2 AND c.family_id=$3))",
+  ];
+  if (filters.mailboxId) {
+    conditions.push("d.mailbox_id=$" + values.push(filters.mailboxId));
+  }
+  if (filters.recipient) {
+    const recipient = "$" + values.push(filters.recipient.toLowerCase());
+    conditions.push(recipientMatch(db, "d.content", recipient));
+  }
+  const limit = values.push(filters.limit + 1);
+  const offset = values.push(filters.offset);
+  const { rows } = await db.query(
+    `SELECT d.id,d.mailbox_id,d.version,d.status,d.created_at,d.content,d.approved_at,
+       o.id AS execution_id,o.status AS queue_status,r.execution_id AS outreach_execution_id
+     FROM drafts d LEFT JOIN draft_connections c ON c.draft_id=d.id
+     LEFT JOIN outbox o ON o.draft_id=d.id
+     LEFT JOIN outreach_approvals r ON r.execution_id=o.id
+     WHERE ${conditions.join(" AND ")}
+     ORDER BY d.created_at DESC,d.id DESC LIMIT $${limit} OFFSET $${offset}`,
+    values,
+  );
+  return {
+    drafts: rows.slice(0, filters.limit).map((d) => ({
+      id: d.id,
+      draftId: d.id,
+      mailboxId: d.mailbox_id,
+      version: d.version,
+      status: d.status,
+      approvedAt: d.approved_at,
+      executionId: d.execution_id,
+      queueStatus: d.queue_status,
+      outreachApproved: Boolean(d.outreach_execution_id),
+      createdAt: d.created_at,
+      subject: d.content.subject,
+      to: d.content.to,
+      cc: d.content.cc ?? [],
+      bcc: d.content.bcc ?? [],
+      approvalUrl: draftReviewLink(d.id),
+    })),
+    nextOffset: rows.length > filters.limit ? filters.offset + filters.limit : null,
+  };
+}
 async function draftReceipt(db: DB, draft: any) {
   const job = await one(db, "SELECT * FROM outbox WHERE draft_id=$1", [draft.id]);
   const evidence = job ? await readSendEvidence(db, job.id) : emptySendEvidence();
+  const sender = await one(db, "SELECT email FROM mailboxes WHERE id=$1", [draft.mailbox_id]);
+  const { to, cc, bcc, subject, attachments = [] } = draft.content;
+  const files = attachments.map(({ filename, contentType, base64 }: any) => {
+    const bytes = Buffer.from(base64, "base64");
+    return { filename, contentType, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  });
   const states: Record<string, string> = {
     Approved: "queued",
     Sending: "processing",
@@ -147,10 +263,12 @@ async function draftReceipt(db: DB, draft: any) {
   return {
     draftId: draft.id,
     version: draft.version,
+    approvalUrl: draftReviewLink(draft.id),
+    review: { from: draft.content.from ?? sender.email, to, cc, bcc, subject, files },
     approvalId: draft.approved_hash && draft.approved_at
       ? digest(JSON.stringify([draft.id, draft.approved_hash, draft.approved_by, draft.approved_at]))
       : null,
-    state: job?.result?.startsWith("DEMO:") ? "simulated" :
+    state: draft.status === "Superseded" ? "superseded" : job?.result?.startsWith("DEMO:") ? "simulated" :
       job ? states[job.status] : draft.approved_hash ? "approved" : "waiting_for_approval",
     executionId: job?.id ?? null,
     queued: job?.status === "Approved",
@@ -208,8 +326,41 @@ export async function createDraft(
   messageId?: string,
   connector?: DraftConnector,
   action?: "send" | "reply" | "forward",
+  idempotencyKey?: string,
+  supersedes?: { id: string; version: number },
 ) {
-  return db.transaction((tx) => createDraftInTransaction(tx, user, mid, content, messageId, connector, action));
+  return db.transaction(async tx => {
+    if (!idempotencyKey && !supersedes)
+      return createDraftInTransaction(tx, user, mid, content, messageId, connector, action);
+    const box = await mailbox(tx, user, mid, true);
+    await one(tx, "SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", [box.workspace_id]);
+    const key = digest(JSON.stringify([user, box.workspace_id, connector?.clientId, idempotencyKey]));
+    const fingerprint = digest(JSON.stringify([mid, contentSchema.parse(content), messageId, action, supersedes]));
+    if (idempotencyKey) {
+      const previous = await one(tx, "SELECT * FROM draft_requests WHERE request_key=$1", [key]);
+      if (previous) {
+        if (previous.request_hash !== fingerprint)
+          throw new HttpError(409, "This idempotency key belongs to a different request.");
+        return getDraft(tx, user, previous.draft_id, connector);
+      }
+    }
+    if (supersedes) {
+      await one(tx, "SELECT id FROM drafts WHERE id=$1 FOR UPDATE", [supersedes.id]);
+      const old = await getDraft(tx, user, supersedes.id, connector);
+      const sourceBox = await mailbox(tx, user, old.mailbox_id, true);
+      if (box.workspace_id !== sourceBox.workspace_id || old.author_id !== user ||
+          (connector && !old.connectorId) || old.version !== supersedes.version ||
+          !["Needs review", "Failed", "Approved"].includes(old.status))
+        throw new HttpError(409, "Only your exact unsent draft can be replaced.");
+      await archiveSendReceipt(tx, old, "cancelled");
+      await tx.query("DELETE FROM outbox WHERE draft_id=$1", [old.id]);
+      await tx.query("UPDATE drafts SET status='Superseded',approved_hash=NULL,approved_at=NULL,approved_by=NULL WHERE id=$1", [old.id]);
+      await audit(tx, box.workspace_id, user, "draft.superseded", old.id);
+    }
+    const draft = await createDraftInTransaction(tx, user, mid, content, messageId, connector, action);
+    if (idempotencyKey) await tx.query("INSERT INTO draft_requests(request_key,request_hash,draft_id) VALUES($1,$2,$3)", [key, fingerprint, draft.id]);
+    return draft;
+  });
 }
 
 export async function createDraftInTransaction(
@@ -248,7 +399,7 @@ export async function createDraftInTransaction(
       mid,
       messageId || null,
       user,
-      JSON.stringify({ ...parsed, ...headers }),
+      JSON.stringify({ ...parsed, ...headers, from: box.email }),
     ],
   );
   if (connector) {
@@ -277,6 +428,8 @@ export async function updateDraft(
       [
         JSON.stringify({
           ...parsed,
+          from: old.content.from ?? old.receipt.review.from,
+          purpose: old.content.purpose ?? parsed.purpose,
           action: old.content.action,
           source: old.content.source,
           inReplyTo: old.content.inReplyTo,
@@ -293,7 +446,7 @@ export async function updateDraft(
       );
     await archiveSendReceipt(tx, previous, "cancelled");
     await tx.query("DELETE FROM outbox WHERE draft_id=$1", [did]);
-    return changed;
+    return getDraft(tx, user, did, connector);
   });
 }
 export async function approveDraft(
@@ -303,14 +456,18 @@ export async function approveDraft(
   version: number,
   execute = false,
 ) {
-  await getDraft(db, user, did);
-  return db.transaction(async (tx) => {
+  return db.transaction((tx) => approveDraftInTransaction(tx, user, did, version, execute));
+}
+
+export async function approveDraftInTransaction(tx: DB, user: string, did: string, version: number, execute: boolean, outreach = false) {
     const d = await one(tx, "SELECT * FROM drafts WHERE id=$1 FOR UPDATE", [
       did,
     ]);
+    if (!d) throw new HttpError(404, "Draft not found.");
     const box = await mailbox(tx, user, d.mailbox_id, true);
     await checkDraftApprovalConnection(tx, d, box, user);
-    if (execute && d.version === version && d.approved_by === user &&
+    const queueOnApproval = execute || Boolean(await draftConnection(tx, did));
+    if (queueOnApproval && d.version === version && d.approved_by === user &&
         d.approved_hash === approvalHash(d)) {
       const receipt = await draftReceipt(tx, d);
       if (receipt.executionId) return { status: d.status, ...receipt };
@@ -318,6 +475,12 @@ export async function approveDraft(
     }
     if (d.version !== version || !["Needs review", "Failed"].includes(d.status))
       throw new HttpError(409, "Review the latest draft before approval.");
+    if (d.content.from && d.content.from !== box.email)
+      throw new HttpError(409, "Sender changed. Create a new draft.");
+    if (d.content.purpose === "job_application" && (box.role !== "owner" || !/@hotmail\.com$/i.test(box.email)))
+      throw new HttpError(409, "Job applications require separate approval from the designated Hotmail mailbox.");
+    if (!outreach && requiresOutreach(box.email, d.content))
+      throw new HttpError(409, "Use Review outreach batch with independent register consent.");
     const hash = approvalHash(d);
     // A definitively failed send needs fresh human approval before a new attempt.
     const priorJob = await one(tx, "SELECT status FROM outbox WHERE draft_id=$1", [did]);
@@ -334,10 +497,9 @@ export async function approveDraft(
     );
     await audit(tx, box.workspace_id, user, "draft.approved", did);
     const approved = await one(tx, "SELECT * FROM drafts WHERE id=$1", [did]);
-    return execute
+    return queueOnApproval
       ? enqueueDraft(tx, approved, box.workspace_id, user)
       : { status: "Approved", ...await draftReceipt(tx, approved) };
-  });
 }
 export async function queueDraft(db: DB, user: string, did: string, connector?: DraftConnector) {
   const draft = await getDraft(db, user, did, connector);

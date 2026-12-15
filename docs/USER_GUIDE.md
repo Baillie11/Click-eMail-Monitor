@@ -2,7 +2,12 @@
 
 ## Connect and find mail
 
-Register, verify your email and sign in. Open Mailboxes and enter the secure IMAP/SMTP settings supplied by your provider. Test connection checks authentication only; it sends no email and does not import messages. Progress and results appear beneath the button.
+Register, verify your email and sign in. Open **Mailboxes → Connect mailbox**.
+
+- For personal Hotmail or Outlook.com, enable IMAP in Outlook.com settings, enter your email address in CMM and select **Sign in with Microsoft**. Your CMM server needs [Microsoft sign-in configured](../README.md#connect-a-personal-hotmail-or-outlookcom-mailbox) for the button to appear.
+- For other compatible mail providers, enter the secure IMAP/SMTP settings supplied by your provider.
+
+Use **Check Now** to import email. **Test connection** checks authentication without sending or importing email. Progress and results appear beneath the button.
 
 Wait for the scheduled check, then use Inbox to search and read imported messages. The last/next check is shown in Mailboxes. Initial imports cover a bounded date window, so older messages may not appear. Pausing a mailbox stops its scheduled processing.
 

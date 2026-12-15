@@ -18,6 +18,7 @@ import {
   proposeAutomation,
   requestBookingSend,
   previewAutomationTrash,
+  processAutomation,
   queueAutomationTrash,
   queueTrashRestore,
   setAutomationControls,
@@ -231,23 +232,41 @@ export function mountAutomationDashboard(app: Express, db: DB) {
         version: z.number().int().positive(),
         confirmed: z.literal(true),
         approveExact: z.boolean().optional(),
+        runNow: z.boolean().optional(),
         destination: z.string().min(1).max(1024).optional(),
       })
       .parse(req.body);
-    res
-      .status(202)
-      .json(
-        await queueAutomationTrash(
-          db,
-          req.userId!,
-          req.params.rule,
-          data.ids,
-          undefined,
-          data.version,
-          data.approveExact,
-          data.destination,
-        ),
-      );
+    if (data.runNow && !data.approveExact)
+      throw new HttpError(400, "Run now requires an exact Trash approval.");
+    const result = await queueAutomationTrash(
+      db,
+      req.userId!,
+      req.params.rule,
+      data.ids,
+      undefined,
+      data.version,
+      data.approveExact,
+      data.destination,
+    );
+    const outcome = result.results?.[0];
+    if (data.runNow && outcome && "execution_id" in outcome && outcome.execution_id) {
+      const executionId = outcome.execution_id;
+      // Use the same claim, lease and approval checks as the scheduled worker.
+      if (outcome.status === "pending") {
+        try {
+          await processAutomation(db, undefined, executionId);
+        } catch {
+          console.error("Confirmed Trash request could not run immediately.");
+        }
+      }
+      const execution = await getAutomationExecution(db, req.userId!, executionId);
+      res.status(["queued", "processing"].includes(execution.state) ? 202 : 200).json({
+        ...result,
+        results: [{ ...outcome, status: execution.status, reason: execution.reason }],
+      });
+      return;
+    }
+    res.status(202).json(result);
   });
   app.post("/api/mailboxes/:id/automation/restore", async (req, res) => {
     const data = z

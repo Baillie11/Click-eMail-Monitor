@@ -35,6 +35,7 @@
     "helmet": "^8.1.0",
     "imapflow": "latest",
     "ipaddr.js": "^2.2.0",
+    "jose": "^6.2.17",
     "lucide-react": "latest",
     "mailparser": "latest",
     "mysql2": "^3.24.6",

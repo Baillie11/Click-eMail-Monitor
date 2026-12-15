@@ -73,6 +73,7 @@ const boolFields = new Set([
   "demo",
   "can_send",
   "unread",
+  "in_trash",
   "enabled",
   "seen",
 ]);

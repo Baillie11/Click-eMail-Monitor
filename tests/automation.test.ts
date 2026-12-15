@@ -632,7 +632,8 @@ it("uses native UID MOVE only after checking current envelope and flags", async 
       client.mailbox.uidValidity = folder === "Trash" ? 9n : 4n;
       return { release: vi.fn() };
     }),
-    fetchOne: vi.fn(async () => ({
+    fetchOne: vi.fn(async (uid: number) => ({
+      uid,
       envelope: { messageId: "<test@example.invalid>" },
       flags: new Set(["\\Flagged"]),
       internalDate: new Date("2021-01-01"),
@@ -683,10 +684,12 @@ it("uses native UID MOVE only after checking current envelope and flags", async 
     91, { uid: true, envelope: true }, { uid: true },
   );
   client.fetchOne.mockResolvedValueOnce({
+    uid: 42,
     envelope: { messageId: source.message_id },
     flags: new Set(),
     internalDate: new Date("2021-01-01"),
   }).mockResolvedValueOnce({
+    uid: 91,
     envelope: { messageId: "<different@example.invalid>" },
     flags: new Set(),
     internalDate: new Date("2021-01-01"),
@@ -863,11 +866,14 @@ it("uses independently owner-approved read, monitoring and draft grants through 
   );
   expect(created).toMatchObject({
     status: "completed",
+    draftId: created.draft.id,
+    approvalUrl: config.origin + "/?draft=" + created.draft.id,
+    receipt: { state: "waiting_for_approval" },
     draft: { status: "Needs review" },
   });
   expect(
     await invoke("create_draft_under_standing_approval", draftArgs),
-  ).toMatchObject({ draft: { id: created.draft.id }, duplicate: true });
+  ).toMatchObject({ draftId: created.draft.id, approvalUrl: created.approvalUrl, duplicate: true });
   expect(
     await one(db, "SELECT content,approved_by FROM drafts WHERE id=$1", [
       created.draft.id,
