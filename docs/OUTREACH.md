@@ -6,7 +6,15 @@ DOT can use `list_pending_drafts` with `includeOutstanding: true` to page throug
 
 In **Review**, the workspace owner can select up to 25 drafts and choose **Review outreach batch**. Review the exact versions and recipients, enter consent evidence references, and verify the sender, unsubscribe mechanism, current opt-outs, and correspondence. CMM checks all selected recipients against each other and cached workspace correspondence. An invalid, changed, or duplicate item prevents the entire batch from being queued. Repeating an approved selection returns the existing execution receipts. Each execution has a unique SMTP Message-ID.
 
-Use **Record outreach opt-out** in Review when an unsubscribe request arrives. The workspace shares the resulting do-not-contact entries across outreach batches. Migration 8 imports clear new-text Inbox opt-outs. The worker checks the register, suppression and prior correspondence again before submission. It holds outreach when a non-demo workspace mailbox is paused, failed, missing Inbox or Sent, behind on imports, or last checked over 30 minutes ago. History is limited to retained mail. Keep the Sponsorship Tracker separate. DOT can read the opt-out status using `check_recipient_correspondence`.
+Use **Record outreach opt-out** in Review when an unsubscribe request arrives. The workspace shares the resulting do-not-contact entries across outreach batches. Migration 10 rechecks retained Inbox mail for clear requests throughout the new text, including after a greeting. It skips quoted replies and signature separators. Existing suppressions remain in place. The worker checks the register, suppression and prior correspondence again before submission. It holds outreach when a non-demo workspace mailbox is paused, failed, missing Inbox or Sent, behind on imports, or last checked over 30 minutes ago. History is limited to retained mail. Keep the Sponsorship Tracker separate. DOT can read the opt-out status using `check_recipient_correspondence`.
+
+## Replacement drafts and coverage
+
+Edits and sender replacements retain marketing restrictions from the original draft, including inferred outreach and prior batch approval. A conflicting purpose is rejected. The review receipt includes the saved purpose. New drafts still need the correct purpose. Wording checks alone cannot detect every marketing message.
+
+The suppression list applies to individually approved drafts and standing sends, replies and forwards, including unlabelled messages. The dedicated booking-confirmation integration remains separate. New opt-outs are checked at approval and before submission.
+
+Migration 11 resets sync cursors and invalidates older coverage reports once. The next polls reconcile the configured import window in pages, preserving existing message IDs. Wait for fresh, complete reports before considering outreach. Oversized messages remain recorded by mailbox, folder, UIDVALIDITY and UID. Each poll retries up to 20 outstanding gaps per folder in addition to its normal page. A successful import, verified provider absence or a retired folder identity clears the corresponding gap. A failed query or an empty page cannot clear it.
 
 ## Google Sheets configuration
 

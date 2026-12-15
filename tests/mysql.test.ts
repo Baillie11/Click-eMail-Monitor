@@ -1,3 +1,4 @@
+import { compile } from "../server/mysql.js";
 import { beforeAll, afterAll, describe, it, expect } from "vitest";
 import { testDatabase } from "./database.js";
 import { migrate } from "../server/schema.js";
@@ -7,6 +8,11 @@ import { seed } from "../server/seed.js";
 import { oauthProvider } from "../server/oauth.js";
 import { digest, id } from "../server/security.js";
 import { claimMailbox, tick } from "../server/worker.js";
+
+it("quotes the reserved MariaDB register column without changing window functions", () => {
+  expect(compile("SELECT row_number, row_number() OVER () FROM outreach_register_rows").sql)
+    .toBe("SELECT `row_number`, row_number() OVER () FROM outreach_register_rows");
+});
 
 describe.skipIf(!process.env.MYSQL_TEST_URL)(
   "MySQL-compatible production dialect",

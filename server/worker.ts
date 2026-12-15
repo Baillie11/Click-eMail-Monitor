@@ -1,4 +1,4 @@
-import { requiresOutreach, suppressReply } from "./outreach-policy.js";
+import { requiresOutreach, suppressReply, optedOutRecipient, recipients } from "./outreach-policy.js";
 import { hasProtectedFlags } from "./automation-trash.js";
 import { processAutomation, queuePolledTrash, recordIncomingMatches } from "./automation.js";
 import { type DB, one } from "./db.js";
@@ -8,7 +8,7 @@ import { matches, approvalHash, checkDraftApprovalConnection } from "./mail-serv
 import { mailbox, audit } from "./access.js";
 import { syncContacts } from "./contact-sync.js";
 import { syncOutreachRegister } from "./outreach-register.js";
-import { optedOutRecipient, recipients, recheckOutreach } from "./outreach.js";
+import { recheckOutreach } from "./outreach.js";
 import { config } from "./config.js";
 import { recordBounce, emptySendEvidence, inspectSent, readSendEvidence, reconcileSentCopies, saveSendEvidence } from "./send-evidence.js";
 export async function storeMessage(
@@ -87,11 +87,13 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
             "SELECT * FROM folders WHERE mailbox_id=$1 AND path=$2",
             [box.id, f.path],
           );
-          if (prev && prev.uidvalidity !== validity)
+          if (prev && prev.uidvalidity !== validity) {
+            await tx.query("DELETE FROM folder_import_gaps WHERE mailbox_id=$1 AND folder=$2", [box.id, f.path]);
             await tx.query(
               "DELETE FROM messages WHERE mailbox_id=$1 AND folder=$2",
               [box.id, f.path],
             );
+          }
           await tx.query(
             `INSERT INTO folders(mailbox_id,path,special_use,uidvalidity) VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,path) DO UPDATE SET special_use=excluded.special_use,last_uid=CASE WHEN folders.uidvalidity=excluded.uidvalidity THEN folders.last_uid ELSE 0 END,uidvalidity=excluded.uidvalidity`,
             [box.id, f.path, f.specialUse || null, validity],
@@ -112,36 +114,64 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
           .filter((u) => u > Number(folder.last_uid))
           .sort((a, b) => a - b);
         const uids = remaining.slice(0, 100);
-        let skipped = 0;
-        for (const uid of uids) {
-          const envelope = await client.fetchOne(
-            uid,
-            { size: true, flags: true, internalDate: true },
-            { uid: true },
-          );
-          if (!envelope) throw new Error("Message metadata unavailable.");
-          if ((envelope.size ?? Infinity) <= config.maxMessageBytes) {
-            const item = await client.fetchOne(
+        const scope = [box.id, f.path, validity];
+        const gapFilter = "mailbox_id=$1 AND folder=$2 AND uidvalidity=$3";
+        // Retry a bounded rotating set without consuming the new-mail page.
+        const retry = (await db.query(
+          `SELECT uid FROM folder_import_gaps WHERE ${gapFilter} AND uid<=$4 ORDER BY checked_at,uid LIMIT 20`,
+          [...scope, folder.last_uid],
+        )).rows.map(row => Number(row.uid));
+        const known = new Set((await db.query(
+          `SELECT uid FROM messages WHERE ${gapFilter} AND uid=ANY($4::bigint[])`,
+          [...scope, [...retry, ...uids]],
+        )).rows.map(row => Number(row.uid)));
+        for (const uid of [...retry, ...uids]) {
+          const key = [...scope, uid];
+          const retrying = uid <= Number(folder.last_uid);
+          if (!known.has(uid)) {
+            const envelope = await client.fetchOne(
               uid,
-              { source: { start: 0, maxLength: config.maxMessageBytes + 1 } },
+              { size: true, flags: true, internalDate: true },
               { uid: true },
             );
-            if (item && item.source) {
+            if (!envelope) {
+              if (!retrying) throw new Error("Message metadata unavailable.");
+              // A failed FETCH alone is not proof the gap disappeared.
+              const present = await client.search({ uid: String(uid) }, { uid: true });
+              if (!present || present.includes(uid)) throw new Error("Skipped UID could not be verified.");
+            } else if ((envelope.size ?? Infinity) > config.maxMessageBytes) {
+              // Persist the gap before advancing. An interrupted sync will
+              // revisit the UID without losing evidence of incomplete coverage.
+              await db.query(`INSERT INTO folder_import_gaps(mailbox_id,folder,uidvalidity,uid)
+                VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,folder,uidvalidity,uid) DO UPDATE SET checked_at=now()`, key);
+              continue;
+            } else {
+              const item = await client.fetchOne(
+                uid,
+                { source: { start: 0, maxLength: config.maxMessageBytes + 1 } },
+                { uid: true },
+              );
+              if (!item || !item.source) throw new Error("Message source unavailable.");
               const msg = await parseMessage(item.source);
-              await storeMessage(db, box, f.path, validity, uid, {
+              // Never retain a new message without its suppression and alert checks.
+              await db.transaction(tx => storeMessage(tx, box, f.path, validity, uid, {
                 ...msg,
                 unread: !envelope.flags?.has("\\Seen"),
                 protectedFlags: hasProtectedFlags(envelope.flags),
                 incomingAt: envelope.internalDate ? new Date(envelope.internalDate) : undefined,
-              });
+              }));
               imported++;
-            } else throw new Error("Message source unavailable.");
-          } else skipped++;
-          await db.query(
-            "UPDATE folders SET last_uid=$1 WHERE mailbox_id=$2 AND path=$3",
-            [uid, box.id, f.path],
-          );
+            }
+          }
+          await db.query(`DELETE FROM folder_import_gaps WHERE ${gapFilter} AND uid=$4`, key);
         }
+        // Advance only after the whole page was accounted for. Known UIDs
+        // are skipped on retry so a partial page does not duplicate mail.
+        if (uids.length) await db.query(
+          "UPDATE folders SET last_uid=$1 WHERE mailbox_id=$2 AND path=$3",
+          [uids.at(-1), box.id, f.path],
+        );
+        const skipped = Number((await one(db, `SELECT count(*) AS total FROM folder_import_gaps WHERE ${gapFilter}`, scope)).total);
         coverage.push({
           path: f.path, specialUse: f.specialUse || null, uidValidity: validity,
           lastUid: uids.at(-1) ?? Number(folder.last_uid), pageSize: 100,
@@ -294,8 +324,7 @@ export async function sendNext(
       return;
     }
     const outreach = await one(tx, "SELECT execution_id FROM outreach_approvals WHERE execution_id=$1", [o.id]);
-    if (outreach &&
-        await optedOutRecipient(tx, b.workspace_id, recipients(d.content))) {
+    if (await optedOutRecipient(tx, b.workspace_id, recipients(d.content))) {
       await tx.query("UPDATE outbox SET status='Failed',completed_at=now(),result='Recipient opted out before submission.' WHERE id=$1", [o.id]);
       await tx.query("UPDATE drafts SET status='Failed' WHERE id=$1", [d.id]);
       await audit(tx, b.workspace_id, null, "send.outreach_opt_out", o.id);
@@ -311,16 +340,17 @@ export async function sendNext(
   if (!item) return;
   const { o, d, b, outreach } = item;
   const preflight = async () => {
-    if (!outreach && !requiresOutreach(b.email, d.content)) return;
-    if (outreach) {
-      try {
+    try {
+      if (outreach) {
         await recheckOutreach(db, b.workspace_id, d.content, o.id);
-        return;
-      } catch {
-        // Never fall through to SMTP when evidence or a lookup is unavailable.
+      } else if (requiresOutreach(b.email, d.content) ||
+                 await optedOutRecipient(db, b.workspace_id, recipients(d.content))) {
+        throw new OutreachHeld();
       }
+    } catch {
+      // Missing evidence or an unavailable lookup must never fall through to SMTP.
+      throw new OutreachHeld();
     }
-    throw new OutreachHeld();
   };
   let status = "Accepted by mail server",
     result = "";

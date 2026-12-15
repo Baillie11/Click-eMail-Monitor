@@ -139,6 +139,26 @@ it("denies missing, inactive, wrong mailbox, wrong recipient and wrong assistant
   ).toThrow();
 });
 
+it("rechecks suppression on standing sends without treating an opt-out as approval", async () => {
+  const address = "suppressed-template@example.invalid";
+  const rule = await activeAssistant({ recipients: [address] });
+  const job = await enqueue(rule, "before-suppression", address);
+  expect(job.status).toBe("pending");
+  await storeMessage(db, box, "INBOX", "1", 98452, {
+    sender: address, body: "Hi team,\nPlease unsubscribe me.\nThanks", subject: "Fixture",
+    receivedAt: new Date(), recipients: {}, attachments: [], headers: {}, html: "", unread: true,
+  });
+  const send = vi.fn();
+  await processAutomation(db, send);
+  expect(send).not.toHaveBeenCalled();
+  expect(await one(db, "SELECT status FROM automation_jobs WHERE id=$1", [job.execution_id]))
+    .toMatchObject({ status: "blocked" });
+  expect(await enqueue(rule, "after-suppression", address)).toMatchObject({ reason: "recipient_opted_out" });
+  expect(await enqueue(rule, "before-suppression", address)).toMatchObject({
+    execution_id: job.execution_id, status: "blocked", duplicate: true,
+  });
+});
+
 it("executes approved template once with concurrent workers and enforces rolling limits", async () => {
   const rule = await activeAssistant({ limits: { hour: 1, day: 5, week: 10 } });
   const [first, duplicate] = await Promise.all([

@@ -4,7 +4,9 @@ import type { DB } from "./db.js";
 // This adapter supports the application's fixed SQL vocabulary, not arbitrary
 // PostgreSQL. Values remain bound parameters, including expanded IN lists.
 export function compile(sql: string, values: any[] = []) {
+  // MariaDB reserves ROW_NUMBER. Quote the register column, leaving window functions intact.
   let s = sql
+    .replace(/\brow_number\b(?!\s*\()/g, "`row_number`")
     .replace(/=ANY\((\$\d+)::(?:text|bigint)\[\]\)/g, " IN ($1)")
     .replace(/::(?:text|int|jsonb)\b/g, "")
     .replace(

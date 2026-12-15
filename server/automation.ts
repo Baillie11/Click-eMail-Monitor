@@ -1,4 +1,4 @@
-import { requiresOutreach } from "./outreach-policy.js";
+import { optedOutRecipient, requiresOutreach } from "./outreach-policy.js";
 import { config } from "./config.js";
 import { getBookingIntegration } from "./automation-integrations.js";
 import {
@@ -842,6 +842,8 @@ async function enqueue(
         duplicate: true,
       };
     }
+    if (scope.trigger !== "booking" && await optedOutRecipient(tx, box.workspace_id, [mail.to]))
+      return reject("recipient_opted_out");
     if (checking)
       return reason
         ? reject(reason)
@@ -1129,7 +1131,8 @@ export async function processAutomation(db: DB, send: (
       await runMove(db, work.box, work.job, work.payload as MoveJob);
       return;
     }
-    if (work.trigger !== "booking" && requiresOutreach(work.box.email, work.payload as Mail)) {
+    if (work.trigger !== "booking" && (requiresOutreach(work.box.email, work.payload as Mail) ||
+        await optedOutRecipient(db, work.box.workspace_id, [(work.payload as Mail).to]).catch(() => true))) {
       await finishMove(db, work.job.id, "blocked", "outreach_review_required");
       return;
     }
@@ -1141,7 +1144,7 @@ export async function processAutomation(db: DB, send: (
       if (send === sendAutomationMail) {
         const submitted = await sendAutomationMail(
           work.box, work.payload as Mail, work.job.id,
-          () => recheckSend(db, work.box, work.job), db,
+          () => recheckSend(db, work.box, work.job, (work.payload as Mail).to), db,
         );
         if (collectEvidence && submitted) {
           Object.assign(evidence, submitted);
@@ -1957,7 +1960,7 @@ async function retryBeforeSubmission(db: DB, job: any) {
   return true;
 }
 
-async function recheckSend(db: DB, box: any, job: any) {
+async function recheckSend(db: DB, box: any, job: any, recipient: string) {
   await db.transaction(async (tx) => {
     await lockWorkspace(tx, box.workspace_id);
     const current = await one(tx, "SELECT * FROM mailboxes WHERE id=$1", [
@@ -1986,6 +1989,8 @@ async function recheckSend(db: DB, box: any, job: any) {
         : await denied(tx, rule, current, actor, job.id);
     if (reason) throw new MoveNotStarted(reason);
     const scope = automationScope.parse(rule.payload);
+    if (scope.trigger !== "booking" && await optedOutRecipient(tx, box.workspace_id, [recipient]).catch(() => true))
+      throw new MoveNotStarted("suppression_hold");
     if (scope.trigger === "reply" || scope.trigger === "forward") {
       const source = await scopedSource(tx, current, scope);
       if (!source || source.hash !== scope.sourceHash)

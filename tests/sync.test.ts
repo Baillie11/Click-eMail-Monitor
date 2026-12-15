@@ -1,3 +1,5 @@
+import { mailboxCoverage } from "../server/access.js";
+import { recheckOutreach } from "../server/outreach.js";
 import { testDatabase } from "./database.js";
 import { beforeAll, afterAll, it, expect, vi } from "vitest";
 import { one, type DB } from "../server/db.js";
@@ -139,4 +141,109 @@ it("retries a definitive failure only after fresh human approval", async () => {
   expect((await getDraft(db, user, d.id)).status).toBe(
     "Accepted by mail server",
   );
+});
+
+it("keeps unresolved oversized UIDs visible across polls, paging and a restart", async () => {
+  const other = await one(db, "SELECT * FROM mailboxes WHERE id<>$1 LIMIT 1", [
+    box.id,
+  ]);
+  const client = fakeImap(111n, [888]);
+  let path = "";
+  let large = true;
+  let inbox = [888];
+  client.list.mockResolvedValue(
+    ["INBOX", "Sent", "Trash"].map((name) => ({
+      path: name,
+      specialUse: name === "INBOX" ? null : "\\" + name,
+      flags: new Set(),
+    })),
+  );
+  client.getMailboxLock.mockImplementation(async (name: string) => {
+    path = name;
+    return { release() {} };
+  });
+  client.search.mockImplementation(async () => (path === "INBOX" ? inbox : []));
+  const normal = client.fetchOne.getMockImplementation()!;
+  client.fetchOne.mockImplementation(async (uid: number, fields: any) => {
+    if (uid === 888 && large) {
+      expect(fields.source).toBeUndefined();
+      return {
+        uid,
+        flags: new Set<string>(),
+        size: config.maxMessageBytes + 1,
+      };
+    }
+    return normal(uid, fields);
+  });
+  client.fetch = async function* (batch: number[]) {
+    for (const uid of batch) yield { uid, flags: new Set<string>() };
+  };
+  const poll = async () => {
+    await syncMailbox(db, other, async () => client as any);
+    return (await mailboxCoverage(db, user)).find((b) => b.id === other.id);
+  };
+  await db.query(
+    "UPDATE mailboxes SET demo=false,status='Connected',last_check=now() WHERE id=$1",
+    [other.id],
+  );
+  try {
+    const first = await poll();
+    expect(first.checkResult).toBe("partial");
+    expect(first.coverage.folders[0]).toMatchObject({
+      lastUid: 888,
+      skippedOversize: 1,
+    });
+    await migrate(db);
+    inbox = [];
+    expect((await poll()).checkResult).toBe("partial");
+    inbox = [889];
+    const advanced = await poll();
+    expect(advanced.coverage.folders[0]).toMatchObject({
+      lastUid: 889,
+      skippedOversize: 1,
+    });
+    expect(advanced.coverage.imported).toBe(1);
+    await expect(
+      recheckOutreach(
+        db,
+        other.workspace_id,
+        { to: ["sink@example.invalid"], body: "Reply Unsubscribe to opt out." },
+        "fixture",
+      ),
+    ).rejects.toThrow("Unresolved mailbox import gap");
+    large = false;
+    inbox = [];
+    const resolved = await poll();
+    expect(resolved.coverage.folders[0]).toMatchObject({
+      lastUid: 889,
+      skippedOversize: 0,
+    });
+    expect(resolved.checkResult).toBe("imported");
+    expect((await poll()).checkResult).toBe("no_new_mail");
+    expect(
+      (
+        await db.query(
+          "SELECT uid FROM messages WHERE mailbox_id=$1 ORDER BY uid",
+          [other.id],
+        )
+      ).rows,
+    ).toEqual([{ uid: 888 }, { uid: 889 }]);
+  } finally {
+    await db.query("UPDATE mailboxes SET demo=true WHERE id=$1", [other.id]);
+  }
+});
+
+it("reconciles old high-water marks once without replacing indexed messages", async () => {
+  const client = fakeImap(333n, [12]);
+  const sync = () => syncMailbox(db, box, async () => client as any);
+  await sync();
+  const original = await one(db, "SELECT id FROM messages WHERE mailbox_id=$1 AND uid=12", [box.id]);
+  await db.query("UPDATE folders SET last_uid=999 WHERE mailbox_id=$1", [box.id]);
+  await db.query("DELETE FROM migration_versions WHERE version=11");
+  await migrate(db);
+  expect(await one(db, "SELECT report FROM mailbox_coverage WHERE mailbox_id=$1", [box.id])).toBeUndefined();
+  expect(await sync()).toBe(0);
+  expect(await one(db, "SELECT id FROM messages WHERE mailbox_id=$1 AND uid=12", [box.id])).toEqual(original);
+  await migrate(db);
+  expect(await one(db, "SELECT last_uid FROM folders WHERE mailbox_id=$1", [box.id])).toMatchObject({ last_uid: 12 });
 });

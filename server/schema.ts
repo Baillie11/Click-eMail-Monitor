@@ -90,7 +90,21 @@ export async function migrate(db: DB) {
     id ${key} PRIMARY KEY, mailbox_id ${key} NOT NULL, owner_id ${key} NOT NULL,
     name text NOT NULL, confirmed_path text, confirmed_at ${time},
     FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE)${options}`);
+  await db.query(`CREATE TABLE IF NOT EXISTS folder_import_gaps(
+    mailbox_id ${key} NOT NULL, folder ${db.dialect === "mysql" ? "varchar(512)" : "text"} NOT NULL,
+    uidvalidity ${key} NOT NULL, uid bigint NOT NULL, checked_at ${time} NOT NULL DEFAULT now(),
+    PRIMARY KEY(mailbox_id,folder,uidvalidity,uid),
+    FOREIGN KEY (mailbox_id,folder) REFERENCES folders(mailbox_id,path) ON DELETE CASCADE)${options}`);
   await backfillOptOuts(db);
+  // The old cursor skipped large UIDs without recording them. Reconcile the
+  // import window once, retaining indexed messages and their original IDs.
+  if (!(await db.query("SELECT version FROM migration_versions WHERE version=11")).rows.length) {
+    await db.transaction(async tx => {
+      await tx.query("UPDATE folders SET last_uid=0 WHERE last_uid>0");
+      await tx.query("DELETE FROM mailbox_coverage");
+      await tx.query("INSERT INTO migration_versions(version) VALUES(11) ON CONFLICT DO NOTHING");
+    });
+  }
   await db.query("INSERT INTO migration_versions(version) VALUES(9) ON CONFLICT DO NOTHING");
   await db.query("INSERT INTO migration_versions(version) VALUES(7) ON CONFLICT DO NOTHING");
   await db.query("INSERT INTO migration_versions(version) VALUES(3) ON CONFLICT DO NOTHING");

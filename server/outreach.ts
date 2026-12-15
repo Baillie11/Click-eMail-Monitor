@@ -1,4 +1,4 @@
-import { newText } from "./outreach-policy.js";
+import { newText, optedOutRecipient, recipients } from "./outreach-policy.js";
 import { z } from "zod";
 import { mailbox, workspace } from "./access.js";
 import { one, type DB } from "./db.js";
@@ -80,29 +80,6 @@ export const outreachBatch = z.object({
       "Select each draft once.",
     ),
 });
-
-export function recipients(content: {
-  to: string[];
-  cc?: string[];
-  bcc?: string[];
-}) {
-  return [...content.to, ...(content.cc ?? []), ...(content.bcc ?? [])].map(
-    (address) => address.toLowerCase(),
-  );
-}
-
-export async function optedOutRecipient(
-  db: DB,
-  workspaceId: string,
-  addresses: string[],
-) {
-  const keys = addresses.map((address) => digest(address.trim().toLowerCase()));
-  return one(
-    db,
-    "SELECT recipient FROM outreach_opt_outs WHERE workspace_id=$1 AND recipient_key=ANY($2::text[]) LIMIT 1",
-    [workspaceId, keys],
-  );
-}
 
 export async function recordOutreachOptOut(
   db: DB,
@@ -382,6 +359,10 @@ export async function recheckOutreach(
 ) {
   requireInstructions(content.body);
   const addresses = recipients(content);
+  // A sync can record a gap before publishing its next coverage report.
+  if (await one(db, `SELECT g.uid FROM folder_import_gaps g JOIN mailboxes b ON b.id=g.mailbox_id
+    WHERE b.workspace_id=$1 AND b.demo=false LIMIT 1`, [workspaceId]))
+    throw new HttpError(409, "Unresolved mailbox import gap.");
   const boxes = (
     await db.query(
       `SELECT b.status,b.paused,b.last_check,c.report FROM mailboxes b

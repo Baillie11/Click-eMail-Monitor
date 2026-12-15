@@ -1,4 +1,4 @@
-import { requiresOutreach } from "./outreach-policy.js";
+import { inheritPurpose, optedOutRecipient, recipients, requiresOutreach } from "./outreach-policy.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB, one } from "./db.js";
@@ -264,7 +264,7 @@ async function draftReceipt(db: DB, draft: any) {
     draftId: draft.id,
     version: draft.version,
     approvalUrl: draftReviewLink(draft.id),
-    review: { from: draft.content.from ?? sender.email, to, cc, bcc, subject, files },
+    review: { from: draft.content.from ?? sender.email, to, cc, bcc, subject, files, purpose: draft.content.purpose ?? null },
     approvalId: draft.approved_hash && draft.approved_at
       ? digest(JSON.stringify([draft.id, draft.approved_hash, draft.approved_by, draft.approved_at]))
       : null,
@@ -335,7 +335,8 @@ export async function createDraft(
     const box = await mailbox(tx, user, mid, true);
     await one(tx, "SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", [box.workspace_id]);
     const key = digest(JSON.stringify([user, box.workspace_id, connector?.clientId, idempotencyKey]));
-    const fingerprint = digest(JSON.stringify([mid, contentSchema.parse(content), messageId, action, supersedes]));
+    const parsed = contentSchema.parse(content);
+    const fingerprint = digest(JSON.stringify([mid, parsed, messageId, action, supersedes]));
     if (idempotencyKey) {
       const previous = await one(tx, "SELECT * FROM draft_requests WHERE request_key=$1", [key]);
       if (previous) {
@@ -352,12 +353,13 @@ export async function createDraft(
           (connector && !old.connectorId) || old.version !== supersedes.version ||
           !["Needs review", "Failed", "Approved"].includes(old.status))
         throw new HttpError(409, "Only your exact unsent draft can be replaced.");
+      parsed.purpose = await inheritPurpose(tx, old, sourceBox.email, parsed);
       await archiveSendReceipt(tx, old, "cancelled");
       await tx.query("DELETE FROM outbox WHERE draft_id=$1", [old.id]);
       await tx.query("UPDATE drafts SET status='Superseded',approved_hash=NULL,approved_at=NULL,approved_by=NULL WHERE id=$1", [old.id]);
       await audit(tx, box.workspace_id, user, "draft.superseded", old.id);
     }
-    const draft = await createDraftInTransaction(tx, user, mid, content, messageId, connector, action);
+    const draft = await createDraftInTransaction(tx, user, mid, parsed, messageId, connector, action);
     if (idempotencyKey) await tx.query("INSERT INTO draft_requests(request_key,request_hash,draft_id) VALUES($1,$2,$3)", [key, fingerprint, draft.id]);
     return draft;
   });
@@ -429,7 +431,7 @@ export async function updateDraft(
         JSON.stringify({
           ...parsed,
           from: old.content.from ?? old.receipt.review.from,
-          purpose: old.content.purpose ?? parsed.purpose,
+          purpose: await inheritPurpose(tx, old, old.receipt.review.from, parsed),
           action: old.content.action,
           source: old.content.source,
           inReplyTo: old.content.inReplyTo,
@@ -481,6 +483,8 @@ export async function approveDraftInTransaction(tx: DB, user: string, did: strin
       throw new HttpError(409, "Job applications require separate approval from the designated Hotmail mailbox.");
     if (!outreach && requiresOutreach(box.email, d.content))
       throw new HttpError(409, "Use Review outreach batch with independent register consent.");
+    if (await optedOutRecipient(tx, box.workspace_id, recipients(d.content)))
+      throw new HttpError(409, "Recipient has opted out. Submission blocked.");
     const hash = approvalHash(d);
     // A definitively failed send needs fresh human approval before a new attempt.
     const priorJob = await one(tx, "SELECT status FROM outbox WHERE draft_id=$1", [did]);

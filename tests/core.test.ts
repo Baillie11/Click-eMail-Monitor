@@ -97,15 +97,24 @@ it("backfills only new unsubscribe requests and shares suppression between mailb
   expect(clearOptOut("Thanks!\nOn Tuesday Alice wrote:\nUnsubscribe")).toBe(false);
   expect(clearOptOut("> Unsubscribe")).toBe(false);
   expect(clearOptOut("To unsubscribe, reply Unsubscribe")).toBe(false);
+  expect(clearOptOut("Hello,\r\n\r\nPlease unsubscribe me.\r\nThank you.")).toBe(true);
+  expect(clearOptOut("Hi team, please remove us from your mailing list!")).toBe(true);
+  expect(clearOptOut("Thanks.\n-- \nUnsubscribe")).toBe(false);
+  expect(clearOptOut("Hello\n-----Original Message-----\nUnsubscribe")).toBe(false);
+  expect(clearOptOut("Please do not unsubscribe me.")).toBe(false);
+  expect(clearOptOut("Thanks\nBegin forwarded message:\nUnsubscribe")).toBe(false);
   const sender = "penny-fixture@example.invalid";
   const other = await one(db, "SELECT * FROM mailboxes WHERE id<>$1 LIMIT 1", [box.id]);
   const row = await storeMessage(db, box, "INBOX", "1", 99120, {
     sender, body: "Initial", subject: "Re: Test", recipients: {}, attachments: [], headers: {},
     receivedAt: new Date(), unread: false, html: "",
   });
-  await db.query("UPDATE messages SET body=$1 WHERE id=$2", ["Unsubscribe\r\n\r\nOn Tuesday Alice wrote:\n> Footer", row.id]);
-  await db.query("DELETE FROM migration_versions WHERE version=8");
+  await db.query("UPDATE messages SET body=$1 WHERE id=$2", ["Hello,\r\nPlease unsubscribe me.\r\n\r\nOn Tuesday Alice wrote:\n> Footer", row.id]);
+  expect(await one(db, "SELECT version FROM migration_versions WHERE version=8")).toBeDefined();
+  await db.query("DELETE FROM migration_versions WHERE version=10");
   await backfillOptOuts(db);
+  await backfillOptOuts(db);
+  expect(await one(db, "SELECT version FROM migration_versions WHERE version=10")).toBeDefined();
   expect((await checkRecipientCorrespondence(db, user, other.id, sender)).optedOut).toBe(true);
 });
 
@@ -160,7 +169,7 @@ it("requires outreach clearance and queues an exact, duplicate-free batch only o
     .toBe(queued.body.confirmations[0].executionId);
   expect((await post(url, { ...data, drafts: [selection(duplicate)] })).status).toBe(409);
   await storeMessage(db, otherBox, "INBOX", "1", 94021, {
-    sender: address, subject: "Re: Fixture", body: "Unsubscribe\r\n\r\n> Previous footer", headers: {},
+    sender: address, subject: "Re: Fixture", body: "Hello,\r\nUnsubscribe\r\n\r\n> Previous footer", headers: {},
     recipients: {}, receivedAt: new Date(), attachments: [], unread: true, html: "",
   });
   expect((await checkRecipientCorrespondence(db, user, box.id, address)).optedOut).toBe(true);
@@ -894,6 +903,16 @@ describe("OAuth and authenticated MCP", () => {
     expect((await mcp("create_reply_draft", create)).id).toBe(absent.id);
     const attachment = { filename: "fixture.txt", contentType: "text/plain", base64: "aGVsbG8=" };
     const other = await one(db, "SELECT id FROM mailboxes WHERE id<>$1 LIMIT 1", [box.id]);
+    const promo = await mcp("create_reply_draft", {
+      mailboxId: box.id, content: { ...draftContent, purpose: "marketing" },
+    });
+    const replacement = await mcp("create_reply_draft", {
+      mailboxId: other.id, supersedes: { id: promo.id, version: 1 },
+      content: { ...draftContent, subject: "Different subject", body: "Different wording" },
+    });
+    expect((await mcp("get_reply_draft", { id: replacement.id })).content.purpose).toBe("marketing");
+    expect((await post("/api/drafts/" + replacement.id + "/approve", { version: 1, execute: true })).status).toBe(409);
+    expect((await mcp("get_send_status", { id: replacement.id }))[0].execution_id).toBeNull();
     const withFile = await mcp("create_reply_draft", { ...create, mailboxId: other.id,
       supersedes: { id: absent.id, version: 1 }, idempotencyKey: "fixture-file-v2",
       content: { ...create.content, attachments: [attachment] },
@@ -1215,4 +1234,31 @@ for (const scenario of ["unavailable", "revoked", "duplicate", "valid"]) it("rec
   const receipt = (await getDraft(db, user, draft.id)).receipt;
   expect(receipt.state).toBe(scenario === "valid" ? "smtp_accepted" : "failed");
   evidence(scenario, draft.id, receipt.executionId);
+});
+
+it("preserves inferred outreach across edits and rejects a conflicting purpose", async () => {
+  const draft = await createDraft(db, user, box.id, { ...draftContent, body: "Reply Unsubscribe to opt out." });
+  const changed = await updateDraft(db, user, draft.id, draftContent, 1);
+  expect(changed.content.purpose).toBe("marketing");
+  await expect(createDraft(db, user, box.id, { ...draftContent, purpose: "job_application" },
+    undefined, undefined, "send", undefined, { id: draft.id, version: 2 })).rejects.toMatchObject({ status: 409 });
+  expect((await getDraft(db, user, draft.id)).status).toBe("Needs review");
+});
+
+it("blocks an unlabelled draft if any recipient opts out after approval", async () => {
+  const address = "unlabelled-hold@example.invalid";
+  const content = { ...draftContent, bcc: [address] };
+  const draft = await createDraft(db, user, box.id, content);
+  const queued = await approveDraft(db, user, draft.id, 1, true);
+  expect(queued.queued).toBe(true);
+  await storeMessage(db, box, "INBOX", "1", 97321, {
+    sender: address, subject: "Fixture", body: "Hi,\r\n\r\nPlease unsubscribe me.\r\nThanks",
+    recipients: {}, receivedAt: new Date(), attachments: [], headers: {}, unread: true, html: "",
+  });
+  const submit = vi.fn();
+  await sendNext(db, submit);
+  expect(submit).not.toHaveBeenCalled();
+  expect((await getDraft(db, user, draft.id)).receipt.state).toBe("failed");
+  const fresh = await createDraft(db, user, box.id, content);
+  await expect(approveDraft(db, user, fresh.id, 1, true)).rejects.toThrow("opted out");
 });
