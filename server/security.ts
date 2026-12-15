@@ -108,8 +108,10 @@ export function cleanHtml(html: string) {
     },
   });
 }
-export function safeMailError(error: any) {
+export function safeMailError(error: any, provider?: string) {
   const code = String(error?.code || "");
+  if (provider === "microsoft" && (/AUTH|LOGIN/.test(code) || error?.status === 401))
+    return "Microsoft authentication failed. Reconnect this mailbox with Microsoft sign-in.";
   if (/AUTH|LOGIN/.test(code))
     return "Authentication failed. Check the mailbox username and password.";
   if (/CERT|TLS|SSL/.test(code))

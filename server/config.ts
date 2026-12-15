@@ -10,6 +10,10 @@ export const config = {
   signupLimit: Number(process.env.SIGNUP_LIMIT || 100),
   mailboxLimit: Number(process.env.MAILBOX_LIMIT || 10),
   minPoll: Number(process.env.MIN_POLL_SECONDS || 60),
+  microsoftClientId: process.env.MICROSOFT_CLIENT_ID,
+  microsoftClientSecret: process.env.MICROSOFT_CLIENT_SECRET,
+  googleClientId: process.env.GOOGLE_CLIENT_ID,
+  googleClientSecret: process.env.GOOGLE_CLIENT_SECRET,
   maxMessageBytes: 10 * 1024 * 1024,
   maxAttachmentBytes: 5 * 1024 * 1024,
 };

@@ -50,6 +50,7 @@ beforeEach(async () => {
   });
 });
 function client() {
+  const mailbox = { uidValidity: 1n };
   return {
     connect: vi.fn(),
     logout: vi.fn().mockResolvedValue(undefined),
@@ -60,23 +61,37 @@ function client() {
         { path: "Trash", specialUse: "\\Trash", flags: new Set() },
       ]),
     capabilities: new Map([["MOVE", true]]),
-    mailbox: { uidValidity: 1n },
-    getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
-    fetchOne: vi.fn().mockResolvedValue({
-      uid: message.uid,
-      envelope: { messageId: message.message_id },
+    mailbox,
+    getMailboxLock: vi.fn(async (path: string) => {
+      if (path !== message.folder) mailbox.uidValidity = 2n;
+      return { release: vi.fn() };
     }),
+    fetchOne: vi.fn(async (uid: number) => ({
+      uid,
+      envelope: { messageId: message.message_id },
+    })),
     messageMove: vi.fn().mockResolvedValue({
       uidValidity: 2n,
       uidMap: new Map([[Number(message.uid), Number(message.uid) + 1000]]),
     }),
   };
 }
+it("blocks a Puzzle Path booking confirmation before contacting the Trash provider", async () => {
+  await db.query("UPDATE messages SET subject=$1 WHERE id=$2", [
+    "Your Puzzle Path booking confirmation",
+    message.id,
+  ]);
+  const makeClient = vi.fn();
+  await expect(trashMessage(db, user, message.id, makeClient)).rejects
+    .toThrow("Protected messages cannot be moved to Trash.");
+  expect(makeClient).not.toHaveBeenCalled();
+});
 it("creates a provider folder and moves exactly one message to its returned path", async () => {
-  const path = "INBOX.Project Mail";
+  const path = "INBOX.Puzzle Path Outreach eMails";
   const c = {
     ...client(),
     mailboxCreate: vi.fn().mockResolvedValue({ path, created: true }),
+    status: vi.fn().mockResolvedValue({ uidValidity: 2n }),
   };
   c.list.mockResolvedValue([{ path, flags: new Set() }] as any);
   const makeClient = async () => c as any;
@@ -84,10 +99,12 @@ it("creates a provider folder and moves exactly one message to its returned path
     db,
     user,
     box.id,
-    "Project Mail",
+    "Puzzle Path Outreach eMails",
     makeClient,
   );
-  expect(c.mailboxCreate).toHaveBeenCalledWith(["Project Mail"]);
+  expect(c.mailboxCreate).toHaveBeenCalledWith(["Puzzle Path Outreach eMails"]);
+  expect(await one(db, "SELECT uidvalidity FROM folders WHERE mailbox_id=$1 AND path=$2", [box.id, path]))
+    .toEqual({ uidvalidity: "2" });
   expect(folder).toEqual({
     mailboxId: box.id,
     path,
@@ -109,7 +126,7 @@ it("creates a provider folder and moves exactly one message to its returned path
   expect(
     await listMessages(db, user, { mailboxId: box.id, folder: path }),
   ).toEqual(
-    expect.arrayContaining([expect.objectContaining({ id: message.id })]),
+    expect.arrayContaining([expect.objectContaining({ id: message.id, in_trash: false })]),
   );
 });
 it("moves exactly one UID, updates local identity and hides Trash from default search", async () => {
@@ -132,10 +149,10 @@ it("moves exactly one UID, updates local identity and hides Trash from default s
     false,
   );
   expect(
-    (await listMessages(db, user, { folder: "Trash" })).some(
+    (await listMessages(db, user, { folder: "Trash" })).find(
       (m) => m.id === message.id,
     ),
-  ).toBe(true);
+  ).toMatchObject({ in_trash: true });
   expect(
     (await one(db, "SELECT lease_owner FROM mailboxes WHERE id=$1", [box.id]))
       .lease_owner,
@@ -222,7 +239,7 @@ it("denies ordinary members even when they can send, and denies strangers", asyn
   ).rejects.toThrow("access denied");
   expect(c.connect).not.toHaveBeenCalled();
 });
-it("requires HTTP confirmation and CSRF; demo deletion makes no mail connection", async () => {
+it("rejects the legacy Trash shortcut even with confirmation and CSRF", async () => {
   await db.query("UPDATE mailboxes SET demo=true WHERE id=$1", [box.id]);
   const app = createApp(db);
   app.use(errorHandler);
@@ -246,6 +263,35 @@ it("requires HTTP confirmation and CSRF; demo deletion makes no mail connection"
     .set("origin", config.origin)
     .set("x-csrf-token", login.body.csrf)
     .send({ confirmed: true });
-  expect(result.status).toBe(200);
-  expect(result.body.demo).toBe(true);
+  expect(result.status).toBe(409);
+  expect((await one(db, "SELECT folder FROM messages WHERE id=$1", [message.id])).folder).toBe(message.folder);
+});
+
+it("creates and lists a folder, then moves a message into it through the dashboard API", async () => {
+  await db.query("UPDATE mailboxes SET demo=true WHERE id=$1", [box.id]);
+  const app = createApp(db);
+  app.use(errorHandler);
+  const agent = request.agent(app);
+  const login = await agent.post("/api/auth/login")
+    .send({ email: "demo@example.invalid", password: "Demo-mail-only-2026" });
+  const headers = { origin: config.origin, "x-csrf-token": login.body.csrf };
+  const folders = "/api/mailboxes/" + box.id + "/folders";
+  const name = "Dashboard projects";
+  const created = await agent.post(folders).set(headers).send({ name }).expect(201);
+  const listed = await agent.get(folders).expect(200);
+  expect(listed.body).toContainEqual(expect.objectContaining({ path: name }));
+  const move = "/api/messages/" + message.id + "/move";
+  await agent.post(move).set(headers).send({ ...created.body, mailboxId: id() }).expect(409);
+  await agent.post(move).set(headers).send(created.body).expect(200);
+  const moved = await agent.get("/api/messages/" + message.id).expect(200);
+  expect(moved.body.folder).toBe(name);
+});
+
+it("does not claim a move when the mapped destination UID has a different Message-ID", async () => {
+  const c = client();
+  c.fetchOne.mockImplementation(async uid => ({
+    uid, envelope: { messageId: uid === Number(message.uid) ? message.message_id : "<wrong@example.invalid>" },
+  }));
+  await expect(trashMessage(db, user, message.id, async () => c as any)).rejects.toThrow("outcome unknown");
+  expect((await one(db, "SELECT folder FROM messages WHERE id=$1", [message.id])).folder).toBe(message.folder);
 });

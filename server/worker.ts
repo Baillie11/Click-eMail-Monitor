@@ -1,3 +1,4 @@
+import { requiresOutreach, suppressReply, optedOutRecipient, recipients } from "./outreach-policy.js";
 import { hasProtectedFlags } from "./automation-trash.js";
 import { processAutomation, queuePolledTrash, recordIncomingMatches } from "./automation.js";
 import { type DB, one } from "./db.js";
@@ -6,8 +7,10 @@ import { imapClient, smtpClient, parseMessage, compose } from "./providers.js";
 import { matches, approvalHash, checkDraftApprovalConnection } from "./mail-service.js";
 import { mailbox, audit } from "./access.js";
 import { syncContacts } from "./contact-sync.js";
+import { syncOutreachRegister } from "./outreach-register.js";
+import { recheckOutreach } from "./outreach.js";
 import { config } from "./config.js";
-import { emptySendEvidence, inspectSent, readSendEvidence, reconcileSentCopies, saveSendEvidence } from "./send-evidence.js";
+import { recordBounce, emptySendEvidence, inspectSent, readSendEvidence, reconcileSentCopies, saveSendEvidence } from "./send-evidence.js";
 export async function storeMessage(
   db: DB,
   box: any,
@@ -42,7 +45,11 @@ export async function storeMessage(
     ],
   );
   const storedFolder = await one(db, "SELECT special_use FROM folders WHERE mailbox_id=$1 AND path=$2", [box.id, folder]);
-  if (storedFolder?.special_use === "\\Trash") return m;
+  if (["\\Trash", "\\Sent"].includes(storedFolder?.special_use)) return m;
+  if (folder.toUpperCase() === "INBOX") {
+    await suppressReply(db, box.workspace_id, m);
+    await recordBounce(db, box, m, message.parsed);
+  }
   const rules = (
     await db.query("SELECT * FROM rules WHERE mailbox_id=$1 AND enabled=true", [
       box.id,
@@ -58,8 +65,9 @@ export async function storeMessage(
   return m;
 }
 export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
-  const client = await makeClient(box);
+  const client = await makeClient(box, db);
   let imported = 0;
+  const coverage = [];
   try {
     await client.connect();
     const folders = await client.list();
@@ -71,7 +79,7 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
     for (const f of available) {
       const lock = await client.getMailboxLock(f.path);
       try {
-        if (!client.mailbox) continue;
+        if (!client.mailbox) throw new Error("Folder could not be selected.");
         const validity = String(client.mailbox.uidValidity);
         await db.transaction(async (tx) => {
           const prev = await one(
@@ -79,11 +87,13 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
             "SELECT * FROM folders WHERE mailbox_id=$1 AND path=$2",
             [box.id, f.path],
           );
-          if (prev && prev.uidvalidity !== validity)
+          if (prev && prev.uidvalidity !== validity) {
+            await tx.query("DELETE FROM folder_import_gaps WHERE mailbox_id=$1 AND folder=$2", [box.id, f.path]);
             await tx.query(
               "DELETE FROM messages WHERE mailbox_id=$1 AND folder=$2",
               [box.id, f.path],
             );
+          }
           await tx.query(
             `INSERT INTO folders(mailbox_id,path,special_use,uidvalidity) VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,path) DO UPDATE SET special_use=excluded.special_use,last_uid=CASE WHEN folders.uidvalidity=excluded.uidvalidity THEN folders.last_uid ELSE 0 END,uidvalidity=excluded.uidvalidity`,
             [box.id, f.path, f.specialUse || null, validity],
@@ -99,39 +109,74 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
           { since, uid: `${Number(folder.last_uid) + 1}:*` },
           { uid: true },
         );
-        const uids = (found || [])
+        if (!found) throw new Error("Folder search failed.");
+        const remaining = found
           .filter((u) => u > Number(folder.last_uid))
-          .sort((a, b) => a - b)
-          .slice(0, 100);
-        for (const uid of uids) {
-          const envelope = await client.fetchOne(
-            uid,
-            { size: true, flags: true, internalDate: true },
-            { uid: true },
-          );
-          if (!envelope) continue;
-          if ((envelope.size ?? Infinity) <= config.maxMessageBytes) {
-            const item = await client.fetchOne(
+          .sort((a, b) => a - b);
+        const uids = remaining.slice(0, 100);
+        const scope = [box.id, f.path, validity];
+        const gapFilter = "mailbox_id=$1 AND folder=$2 AND uidvalidity=$3";
+        // Retry a bounded rotating set without consuming the new-mail page.
+        const retry = (await db.query(
+          `SELECT uid FROM folder_import_gaps WHERE ${gapFilter} AND uid<=$4 ORDER BY checked_at,uid LIMIT 20`,
+          [...scope, folder.last_uid],
+        )).rows.map(row => Number(row.uid));
+        const known = new Set((await db.query(
+          `SELECT uid FROM messages WHERE ${gapFilter} AND uid=ANY($4::bigint[])`,
+          [...scope, [...retry, ...uids]],
+        )).rows.map(row => Number(row.uid)));
+        for (const uid of [...retry, ...uids]) {
+          const key = [...scope, uid];
+          const retrying = uid <= Number(folder.last_uid);
+          if (!known.has(uid)) {
+            const envelope = await client.fetchOne(
               uid,
-              { source: { start: 0, maxLength: config.maxMessageBytes + 1 } },
+              { size: true, flags: true, internalDate: true },
               { uid: true },
             );
-            if (item && item.source) {
+            if (!envelope) {
+              if (!retrying) throw new Error("Message metadata unavailable.");
+              // A failed FETCH alone is not proof the gap disappeared.
+              const present = await client.search({ uid: String(uid) }, { uid: true });
+              if (!present || present.includes(uid)) throw new Error("Skipped UID could not be verified.");
+            } else if ((envelope.size ?? Infinity) > config.maxMessageBytes) {
+              // Persist the gap before advancing. An interrupted sync will
+              // revisit the UID without losing evidence of incomplete coverage.
+              await db.query(`INSERT INTO folder_import_gaps(mailbox_id,folder,uidvalidity,uid)
+                VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,folder,uidvalidity,uid) DO UPDATE SET checked_at=now()`, key);
+              continue;
+            } else {
+              const item = await client.fetchOne(
+                uid,
+                { source: { start: 0, maxLength: config.maxMessageBytes + 1 } },
+                { uid: true },
+              );
+              if (!item || !item.source) throw new Error("Message source unavailable.");
               const msg = await parseMessage(item.source);
-              await storeMessage(db, box, f.path, validity, uid, {
+              // Never retain a new message without its suppression and alert checks.
+              await db.transaction(tx => storeMessage(tx, box, f.path, validity, uid, {
                 ...msg,
                 unread: !envelope.flags?.has("\\Seen"),
                 protectedFlags: hasProtectedFlags(envelope.flags),
                 incomingAt: envelope.internalDate ? new Date(envelope.internalDate) : undefined,
-              });
+              }));
               imported++;
             }
           }
-          await db.query(
-            "UPDATE folders SET last_uid=$1 WHERE mailbox_id=$2 AND path=$3",
-            [uid, box.id, f.path],
-          );
+          await db.query(`DELETE FROM folder_import_gaps WHERE ${gapFilter} AND uid=$4`, key);
         }
+        // Advance only after the whole page was accounted for. Known UIDs
+        // are skipped on retry so a partial page does not duplicate mail.
+        if (uids.length) await db.query(
+          "UPDATE folders SET last_uid=$1 WHERE mailbox_id=$2 AND path=$3",
+          [uids.at(-1), box.id, f.path],
+        );
+        const skipped = Number((await one(db, `SELECT count(*) AS total FROM folder_import_gaps WHERE ${gapFilter}`, scope)).total);
+        coverage.push({
+          path: f.path, specialUse: f.specialUse || null, uidValidity: validity,
+          lastUid: uids.at(-1) ?? Number(folder.last_uid), pageSize: 100,
+          remaining: remaining.length - uids.length, skippedOversize: skipped,
+        });
         // Refresh flags/deletions for the bounded retained window without changing read state.
         const retained = (
           await db.query(
@@ -167,6 +212,9 @@ export async function syncMailbox(db: DB, box: any, makeClient = imapClient) {
   } finally {
     await client.logout().catch(() => client.close());
   }
+  await db.query(`INSERT INTO mailbox_coverage(mailbox_id,checked_at,report) VALUES($1,now(),$2)
+    ON CONFLICT(mailbox_id) DO UPDATE SET checked_at=excluded.checked_at,report=excluded.report`,
+    [box.id, JSON.stringify({ folders: coverage, imported })]);
   return imported;
 }
 export async function claimMailbox(db: DB, owner: string) {
@@ -202,7 +250,7 @@ export async function recoverOutbox(db: DB) {
     if (!box || box.demo) continue;
     const evidence = await readSendEvidence(db, job.id);
     evidence.messageId ??= `<${job.id}@${box.email.split("@")[1]}>`;
-    evidence.sent = await inspectSent(box, evidence.messageId);
+    evidence.sent = await inspectSent(box, evidence.messageId, undefined, db);
     evidence.sentChecks++;
     await saveSendEvidence(db, job.id, evidence);
   }
@@ -219,6 +267,7 @@ export function leasedDatabase(db: DB, mid: string, owner: string): DB {
     if (!valid) throw new Error("Mailbox sync lease was lost.");
   };
   return {
+    dialect: db.dialect,
     query: async (s, v) =>
       db.transaction(async (tx) => {
         await fence(tx);
@@ -232,6 +281,8 @@ export function leasedDatabase(db: DB, mid: string, owner: string): DB {
     close: async () => {},
   };
 }
+class OutreachHeld extends Error {}
+
 export async function sendNext(
   db: DB,
   send?: (box: any, draft: any) => Promise<string>,
@@ -254,6 +305,7 @@ export async function sendNext(
       const approver = await mailbox(tx, d.approved_by, d.mailbox_id, true);
       await checkDraftApprovalConnection(tx, d, approver, d.approved_by);
       if (
+        (d.content.from && d.content.from !== b.email) ||
         o.version !== d.version ||
         o.content_hash !== approvalHash(d) ||
         d.approved_hash !== o.content_hash ||
@@ -271,19 +323,40 @@ export async function sendNext(
       );
       return;
     }
+    const outreach = await one(tx, "SELECT execution_id FROM outreach_approvals WHERE execution_id=$1", [o.id]);
+    if (await optedOutRecipient(tx, b.workspace_id, recipients(d.content))) {
+      await tx.query("UPDATE outbox SET status='Failed',completed_at=now(),result='Recipient opted out before submission.' WHERE id=$1", [o.id]);
+      await tx.query("UPDATE drafts SET status='Failed' WHERE id=$1", [d.id]);
+      await audit(tx, b.workspace_id, null, "send.outreach_opt_out", o.id);
+      return;
+    }
     await tx.query(
       `UPDATE outbox SET status='Sending',started_at=now() WHERE id=$1`,
       [o.id],
     );
     await tx.query(`UPDATE drafts SET status='Sending' WHERE id=$1`, [d.id]);
-    return { o, d, b };
+    return { o, d, b, outreach };
   });
   if (!item) return;
-  const { o, d, b } = item;
+  const { o, d, b, outreach } = item;
+  const preflight = async () => {
+    try {
+      if (outreach) {
+        await recheckOutreach(db, b.workspace_id, d.content, o.id);
+      } else if (requiresOutreach(b.email, d.content) ||
+                 await optedOutRecipient(db, b.workspace_id, recipients(d.content))) {
+        throw new OutreachHeld();
+      }
+    } catch {
+      // Missing evidence or an unavailable lookup must never fall through to SMTP.
+      throw new OutreachHeld();
+    }
+  };
   let status = "Accepted by mail server",
     result = "";
   const evidence = emptySendEvidence();
   try {
+    if (send || b.demo) await preflight();
     if (send) result = await send(b, d);
     else if (b.demo) {
       result = "DEMO: simulated acceptance; no email was sent.";
@@ -293,8 +366,9 @@ export async function sendNext(
       const messageId = `<${o.id}@${b.email.split("@")[1]}>`;
       evidence.messageId = messageId;
       const raw = await compose(b, d.content, messageId);
-      const transport = await smtpClient(b);
+      const transport = await smtpClient(b, db);
       try {
+        await preflight();
         const sent = await transport.sendMail({
           envelope: {
             from: b.email,
@@ -304,6 +378,7 @@ export async function sendNext(
         });
         evidence.smtp = {
           status: sent.accepted.length ? sent.rejected.length ? "partially_accepted" : "accepted" : "rejected",
+          accepted: sent.accepted.map(String), rejected: sent.rejected.map(String),
           acceptedCount: sent.accepted.length,
           rejectedCount: sent.rejected.length,
           observedAt: new Date().toISOString(),
@@ -320,22 +395,42 @@ export async function sendNext(
       }
       await saveSendEvidence(db, o.id, evidence);
       if (evidence.smtp.acceptedCount) {
-        evidence.sent = await inspectSent(b, messageId, b.settings.serverSavesSent ? undefined : raw);
+        evidence.sent = await inspectSent(b, messageId, b.settings.serverSavesSent ? undefined : raw, db);
         evidence.sentChecks++;
+        const { folder, uid, uidValidity } = evidence.sent;
+        if (folder && uid && uidValidity && raw.length <= config.maxMessageBytes) {
+          try {
+            const message = await parseMessage(raw);
+            await db.transaction(async tx => {
+              await tx.query(
+                "INSERT INTO folders(mailbox_id,path,special_use,uidvalidity) VALUES($1,$2,$3,$4) ON CONFLICT(mailbox_id,path) DO NOTHING",
+                [b.id, folder, "\\Sent", uidValidity],
+              );
+              const known = await one(tx, "SELECT uidvalidity,special_use FROM folders WHERE mailbox_id=$1 AND path=$2 FOR UPDATE", [b.id, folder]);
+              if (known?.uidvalidity !== uidValidity) return;
+              if (known.special_use !== "\\Sent")
+                await tx.query("UPDATE folders SET special_use=$3 WHERE mailbox_id=$1 AND path=$2", [b.id, folder, "\\Sent"]);
+              await storeMessage(tx, b, folder, uidValidity, uid, { ...message, unread: false });
+            });
+          } catch {
+            // The provider copy is already present and will be imported by normal mailbox sync.
+            console.error("Sent copy could not be indexed immediately.");
+          }
+        }
       }
     }
   } catch (e: any) {
-    const definite =
+    const definite = e instanceof OutreachHeld ||
       ["EAUTH", "EDNS", "ETLS"].includes(e.code) ||
       Number(e.responseCode) >= 400;
     status = definite ? "Failed" : "Delivery uncertain";
-    result = definite
-      ? safeMailError(e)
+    result = e instanceof OutreachHeld ? "Outreach held before SMTP. Check consent, suppression, unsubscribe instructions and prior correspondence." : definite
+      ? safeMailError(e, b.provider)
       : "Sending ended without a definitive result. Check the provider Sent folder or logs before creating another reply.";
     if (evidence.smtp.status === "unknown" && definite)
       evidence.smtp = { ...evidence.smtp, status: "failed", observedAt: new Date().toISOString() };
     if (!definite && evidence.messageId) {
-      evidence.sent = await inspectSent(b, evidence.messageId);
+      evidence.sent = await inspectSent(b, evidence.messageId, undefined, db);
       evidence.sentChecks++;
     }
   }
@@ -383,7 +478,7 @@ async function runMailboxCheck(db: DB, box: any, owner: string, sync = syncMailb
       await db.query(
         `UPDATE mailboxes SET status=$1,failures=failures+1,next_check=now()+($2*interval '1 second') WHERE id=$3 AND lease_owner=$4`,
         [
-          safeMailError(e),
+          safeMailError(e, box.provider),
           Math.min(
             86400,
             Math.max(config.minPoll, box.settings.pollSeconds) *
@@ -393,7 +488,7 @@ async function runMailboxCheck(db: DB, box: any, owner: string, sync = syncMailb
           owner,
         ],
       );
-      return { ok: false as const, error: safeMailError(e) };
+      return { ok: false as const, error: safeMailError(e, box.provider) };
     } finally {
       clearInterval(heartbeat);
       await db.query(
@@ -430,4 +525,9 @@ export async function tick(db: DB, sync = syncMailbox) {
   await db.query("DELETE FROM oauth_codes WHERE expires_at<now()");
   await db.query("DELETE FROM oauth_tokens WHERE expires_at<now()");
   await db.query("DELETE FROM oauth_refresh_tokens WHERE expires_at<now()");
+  try {
+    await syncOutreachRegister(db);
+  } catch {
+    console.error("Outreach register sync failed; check the Google Sheets connection and register layout.");
+  }
 }

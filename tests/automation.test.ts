@@ -139,6 +139,26 @@ it("denies missing, inactive, wrong mailbox, wrong recipient and wrong assistant
   ).toThrow();
 });
 
+it("rechecks suppression on standing sends without treating an opt-out as approval", async () => {
+  const address = "suppressed-template@example.invalid";
+  const rule = await activeAssistant({ recipients: [address] });
+  const job = await enqueue(rule, "before-suppression", address);
+  expect(job.status).toBe("pending");
+  await storeMessage(db, box, "INBOX", "1", 98452, {
+    sender: address, body: "Hi team,\nPlease unsubscribe me.\nThanks", subject: "Fixture",
+    receivedAt: new Date(), recipients: {}, attachments: [], headers: {}, html: "", unread: true,
+  });
+  const send = vi.fn();
+  await processAutomation(db, send);
+  expect(send).not.toHaveBeenCalled();
+  expect(await one(db, "SELECT status FROM automation_jobs WHERE id=$1", [job.execution_id]))
+    .toMatchObject({ status: "blocked" });
+  expect(await enqueue(rule, "after-suppression", address)).toMatchObject({ reason: "recipient_opted_out" });
+  expect(await enqueue(rule, "before-suppression", address)).toMatchObject({
+    execution_id: job.execution_id, status: "blocked", duplicate: true,
+  });
+});
+
 it("executes approved template once with concurrent workers and enforces rolling limits", async () => {
   const rule = await activeAssistant({ limits: { hour: 1, day: 5, week: 10 } });
   const [first, duplicate] = await Promise.all([
@@ -632,7 +652,8 @@ it("uses native UID MOVE only after checking current envelope and flags", async 
       client.mailbox.uidValidity = folder === "Trash" ? 9n : 4n;
       return { release: vi.fn() };
     }),
-    fetchOne: vi.fn(async () => ({
+    fetchOne: vi.fn(async (uid: number) => ({
+      uid,
       envelope: { messageId: "<test@example.invalid>" },
       flags: new Set(["\\Flagged"]),
       internalDate: new Date("2021-01-01"),
@@ -683,10 +704,12 @@ it("uses native UID MOVE only after checking current envelope and flags", async 
     91, { uid: true, envelope: true }, { uid: true },
   );
   client.fetchOne.mockResolvedValueOnce({
+    uid: 42,
     envelope: { messageId: source.message_id },
     flags: new Set(),
     internalDate: new Date("2021-01-01"),
   }).mockResolvedValueOnce({
+    uid: 91,
     envelope: { messageId: "<different@example.invalid>" },
     flags: new Set(),
     internalDate: new Date("2021-01-01"),
@@ -863,11 +886,14 @@ it("uses independently owner-approved read, monitoring and draft grants through 
   );
   expect(created).toMatchObject({
     status: "completed",
+    draftId: created.draft.id,
+    approvalUrl: config.origin + "/?draft=" + created.draft.id,
+    receipt: { state: "waiting_for_approval" },
     draft: { status: "Needs review" },
   });
   expect(
     await invoke("create_draft_under_standing_approval", draftArgs),
-  ).toMatchObject({ draft: { id: created.draft.id }, duplicate: true });
+  ).toMatchObject({ draftId: created.draft.id, approvalUrl: created.approvalUrl, duplicate: true });
   expect(
     await one(db, "SELECT content,approved_by FROM drafts WHERE id=$1", [
       created.draft.id,

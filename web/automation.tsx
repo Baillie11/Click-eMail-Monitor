@@ -376,6 +376,7 @@ export function AutomationView({ workspaceId, owner, boxes, api, run, initialMai
                   <strong>{rule.payload.name}</strong> · {rule.status} · version{" "}
                   {rule.version}
                   <small>{formatRuleUsage(overview, rule, "requests")}</small>
+                  <small>{rule.payload.expiresAt ? "Expires " + new Date(String(rule.payload.expiresAt)).toLocaleString() : "No automatic expiry"}</small>
                   {rule.payload.trigger === "monitor" &&
                     rule.payload.ongoing === true && (
                       <small>

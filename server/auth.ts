@@ -129,6 +129,29 @@ export function requireCsrf(req: Request, _res: Response, next: NextFunction) {
   }
   next();
 }
+// Call within a transaction holding the users signup lock.
+export async function createAccount(
+  tx: DB,
+  data: { email: string; passwordHash: string; name: string; workspace: string; verified: boolean },
+) {
+  const n = await one(tx, "SELECT count(*)::int AS count FROM users");
+  if (n.count >= config.signupLimit)
+    throw new HttpError(503, "Registration capacity reached.");
+  const userId = id(), workspaceId = id();
+  await tx.query(
+    "INSERT INTO users(id,email,password,name,verified) VALUES($1,$2,$3,$4,$5)",
+    [userId, data.email, data.passwordHash, data.name, data.verified],
+  );
+  await tx.query("INSERT INTO workspaces(id,name) VALUES($1,$2)", [
+    workspaceId,
+    data.workspace,
+  ]);
+  await tx.query(
+    "INSERT INTO members(workspace_id,user_id,role) VALUES($1,$2,'owner')",
+    [workspaceId, userId],
+  );
+  return userId;
+}
 export function authRoutes(app: Express, db: DB) {
   app.post("/api/auth/register", async (req, res) => {
     if (config.demo)
@@ -142,26 +165,10 @@ export function authRoutes(app: Express, db: DB) {
         503,
         "Account email delivery must be configured before registration.",
       );
-    const uid = id(),
-      wid = id(),
-      pw = await hash(data.password);
-    await db.transaction(async (tx) => {
+    const passwordHash = await hash(data.password);
+    const uid = await db.transaction(async (tx) => {
       await tx.query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE");
-      const n = await one(tx, "SELECT count(*)::int AS count FROM users");
-      if (n.count >= config.signupLimit)
-        throw new HttpError(503, "Registration capacity reached.");
-      await tx.query(
-        "INSERT INTO users(id,email,password,name) VALUES($1,$2,$3,$4)",
-        [uid, data.email, pw, data.name],
-      );
-      await tx.query("INSERT INTO workspaces(id,name) VALUES($1,$2)", [
-        wid,
-        data.workspace,
-      ]);
-      await tx.query(
-        "INSERT INTO members(workspace_id,user_id,role) VALUES($1,$2,'owner')",
-        [wid, uid],
-      );
+      return createAccount(tx, { ...data, passwordHash, verified: false });
     });
     const raw = await issueToken(db, uid, "verify");
     await notifyAccount(data.email, "verify", raw);

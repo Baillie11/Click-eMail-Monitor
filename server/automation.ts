@@ -1,7 +1,9 @@
+import { optedOutRecipient, requiresOutreach } from "./outreach-policy.js";
 import { config } from "./config.js";
 import { getBookingIntegration } from "./automation-integrations.js";
 import {
   hasProtectedContent,
+  isPuzzlePathBooking,
   hasProtectedFlags,
   matchesTrash,
   previewTrash,
@@ -14,7 +16,7 @@ import { z } from "zod";
 import { mailbox, workspace, audit, visibleMailboxes } from "./access.js";
 import { one, type DB } from "./db.js";
 import { HttpError, decrypt, digest, encrypt, id } from "./security.js";
-import { createDraftInTransaction } from "./mail-service.js";
+import { createDraftInTransaction, draftSaveReceipt, getDraft } from "./mail-service.js";
 import { compose, smtpClient } from "./providers.js";
 import { emptySendEvidence, inspectSent } from "./send-evidence.js";
 
@@ -331,7 +333,10 @@ export async function getAutomationRule(db: DB, user: string, ruleId: string) {
   const rule = await one(db, ruleQuery + " WHERE r.id=$1", [ruleId]);
   if (!rule) throw new HttpError(404, "Standing approval not found.");
   await mailbox(db, user, rule.mailbox_id);
-  return withStatus(rule);
+  return { ...withStatus(rule), approvalUrl: ruleLink(rule) };
+}
+function ruleLink(rule: { id: string; workspace_id: string; mailbox_id: string }) {
+  return config.origin + "/?" + new URLSearchParams({ automation: rule.id, workspace: rule.workspace_id, mailbox: rule.mailbox_id });
 }
 function withStatus(rule: any) {
   const expires = rule.payload.expiresAt;
@@ -351,6 +356,8 @@ export async function proposeAutomation(
   expectedVersion?: number,
 ) {
   const scope = automationScope.parse(payload);
+  if ("clientId" in scope && scope.clientId && !scope.expiresAt)
+    scope.expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
   return db.transaction(async (tx) => {
     const box = await mailbox(tx, user, mailboxId);
     await lockWorkspace(tx, box.workspace_id);
@@ -374,6 +381,8 @@ export async function proposeAutomation(
           400,
           "Choose an existing message in this mailbox outside Trash.",
         );
+      if (isPuzzlePathBooking(message))
+        throw new HttpError(409, "Protected messages cannot be moved to Trash.");
       scope.targetFingerprint = trashFingerprint(message);
       if (scope.destinationFolder &&
           (!await exactMoveDestination(tx, box.id, scope.destinationFolder) || scope.destinationFolder === message.folder))
@@ -739,7 +748,9 @@ async function enqueue(
       [ruleId, box.id],
     );
     const actor = "actor" in input ? input.actor : undefined;
+    const approvalUrl = rule ? ruleLink(rule) : undefined;
     const reject = (reason: string, execution_id?: string) => ({
+      approvalUrl,
       status: "awaiting_approval",
       reason,
       rule_id: ruleId,
@@ -803,6 +814,7 @@ async function enqueue(
       scope.trigger === "booking"
         ? bookingKey(box, entity)
         : digest(JSON.stringify([box.workspace_id, box.id, action, identity]));
+    if (scope.trigger !== "booking" && requiresOutreach(box.email, mail)) return reject("outreach_review_required");
     const fingerprint = digest(JSON.stringify(mail));
     const reason = await denied(tx, rule, box, actor);
     const checking = "check" in input && input.check;
@@ -824,11 +836,14 @@ async function enqueue(
         return reject("idempotency_conflict");
       return {
         status: previous.status,
+        approvalUrl,
         execution_id: previous.id,
         mailbox: box.email,
         duplicate: true,
       };
     }
+    if (scope.trigger !== "booking" && await optedOutRecipient(tx, box.workspace_id, [mail.to]))
+      return reject("recipient_opted_out");
     if (checking)
       return reason
         ? reject(reason)
@@ -868,6 +883,7 @@ async function enqueue(
           rule_id: ruleId,
           approval_id: ruleId + ":" + rule.version,
           execution_id: job,
+          approvalUrl,
           authorisation: "standing_approval",
         };
   });
@@ -994,6 +1010,7 @@ export async function sendAutomationMail(
   mail: Mail,
   jobId: string,
   recheck?: () => Promise<void>,
+  db?: DB,
 ) {
   if (box.demo) return;
   const messageId = `<automation-${jobId}@${box.email.split("@")[1]}>`;
@@ -1002,7 +1019,7 @@ export async function sendAutomationMail(
     { ...mail, to: [mail.to] },
     messageId,
   );
-  const transport = await smtpClient(box).catch(() => {
+  const transport = await smtpClient(box, db).catch(() => {
     throw new SubmissionNotStarted();
   });
   try {
@@ -1029,15 +1046,21 @@ export async function sendAutomationMail(
 
 export async function processAutomation(db: DB, send: (
   ...args: Parameters<typeof sendAutomationMail>
-) => Promise<unknown> = sendAutomationMail) {
-  await db.query(
-    "INSERT INTO automation_runtime(id,last_seen) VALUES(1,now()) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen",
-  );
-  await db.query(`UPDATE automation_jobs SET status=CASE WHEN action IN ('send','reply','forward') THEN 'delivery_uncertain' ELSE 'move_uncertain' END,secret=NULL,token_hash=NULL,
-    reason='worker_interrupted',completed_at=now() WHERE status='running' AND started_at<now()-interval '10 minutes'`);
+) => Promise<unknown> = sendAutomationMail, dashboardTrashId?: string) {
+  if (!dashboardTrashId) {
+    await db.query(
+      "INSERT INTO automation_runtime(id,last_seen) VALUES(1,now()) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen",
+    );
+    await db.query(`UPDATE automation_jobs SET status=CASE WHEN action IN ('send','reply','forward') THEN 'delivery_uncertain' ELSE 'move_uncertain' END,secret=NULL,token_hash=NULL,
+      reason='worker_interrupted',completed_at=now() WHERE status='running' AND started_at<now()-interval '10 minutes'`);
+  }
+  const target = dashboardTrashId
+    ? "AND j.id=$1 AND j.actor='dashboard' AND j.action='trash' AND j.token_hash IS NULL"
+    : "";
   const candidates = (
     await db.query(`SELECT j.id,j.mailbox_id,b.workspace_id FROM automation_jobs j
-    JOIN mailboxes b ON b.id=j.mailbox_id WHERE j.status='pending' AND j.available_at<=now() ORDER BY j.available_at,j.created_at LIMIT 30`)
+    JOIN mailboxes b ON b.id=j.mailbox_id WHERE j.status='pending' AND j.available_at<=now() ${target}
+    ORDER BY j.available_at,j.created_at LIMIT 30`, dashboardTrashId ? [dashboardTrashId] : [])
   ).rows;
   for (const candidate of candidates) {
     const work = await db.transaction(async (tx) => {
@@ -1108,19 +1131,25 @@ export async function processAutomation(db: DB, send: (
       await runMove(db, work.box, work.job, work.payload as MoveJob);
       return;
     }
+    if (work.trigger !== "booking" && (requiresOutreach(work.box.email, work.payload as Mail) ||
+        await optedOutRecipient(db, work.box.workspace_id, [(work.payload as Mail).to]).catch(() => true))) {
+      await finishMove(db, work.job.id, "blocked", "outreach_review_required");
+      return;
+    }
     let status = work.box.demo ? "simulated" : "sent";
     let reason: string | null = null;
     const collectEvidence = work.trigger !== "booking" && send === sendAutomationMail;
     const evidence = emptySendEvidence();
     try {
       if (send === sendAutomationMail) {
-        const submitted = await sendAutomationMail(work.box, work.payload as Mail, work.job.id, () =>
-          recheckSend(db, work.box, work.job),
+        const submitted = await sendAutomationMail(
+          work.box, work.payload as Mail, work.job.id,
+          () => recheckSend(db, work.box, work.job, (work.payload as Mail).to), db,
         );
         if (collectEvidence && submitted) {
           Object.assign(evidence, submitted);
           await saveAutomationSendEvidence(db, work.job.id, evidence);
-          evidence.sent = await inspectSent(work.box, submitted.messageId);
+          evidence.sent = await inspectSent(work.box, submitted.messageId, undefined, db);
         }
       } else await send(work.box, work.payload as Mail, work.job.id);
     } catch (error: any) {
@@ -1161,7 +1190,7 @@ export async function processAutomation(db: DB, send: (
       if (collectEvidence && !work.box.demo) {
         evidence.messageId ??= `<automation-${work.job.id}@${work.box.email.split("@")[1]}>`;
         if (status === "delivery_uncertain")
-          evidence.sent = await inspectSent(work.box, evidence.messageId);
+          evidence.sent = await inspectSent(work.box, evidence.messageId, undefined, db);
         else evidence.smtp.status = "failed";
       }
     }
@@ -1208,6 +1237,7 @@ export async function getAutomationExecution(db: DB, user: string, executionId: 
   };
   return {
     ...job,
+    approvalUrl: ruleLink({ id: job.rule_id, workspace_id: box.workspace_id, mailbox_id: box.id }),
     approval_id: `${job.rule_id}:${job.version}`,
     state: verifiedMove ? box.demo ? "simulated" : "verified_success" : states[job.status] ?? job.status,
     evidence: evidence ? JSON.parse(evidence.evidence) : submission ? JSON.parse(submission.evidence) : null,
@@ -1520,6 +1550,7 @@ function matchesTrashGrant(scope: TrashScope, message: any) {
     return (
       message.id === scope.targetMessageId &&
       message.special_use !== "\\Trash" &&
+      !isPuzzlePathBooking(message) &&
       trashFingerprint(message) === scope.targetFingerprint
     );
   return Boolean(scope.criteria && matchesTrash(scope.criteria, message));
@@ -1658,12 +1689,17 @@ export async function queueTrashRestore(
         ruleQuery + " WHERE r.id=$1 AND r.mailbox_id=$2",
         [moved.rule_id, mailboxId],
       );
+      const previous = await one(
+        tx,
+        "SELECT id FROM automation_jobs WHERE idempotency_key=$1",
+        [key],
+      );
       const reason =
         actor &&
         (await authoriseRestore(
           tx,
           box,
-          { rule_id: moved.rule_id, version: rule?.version, user_id: user },
+          { id: previous?.id, rule_id: moved.rule_id, version: rule?.version, user_id: user },
           actor,
         ));
       if (reason) {
@@ -1781,6 +1817,7 @@ async function runMove(db: DB, box: any, job: any, payload: MoveJob) {
       undefined,
       payload.expectedDestination,
       job.action === "move",
+      db,
     );
     if (!destination) {
       await finishMove(db, job.id, "move_uncertain", "destination_identity_unverified");
@@ -1923,7 +1960,7 @@ async function retryBeforeSubmission(db: DB, job: any) {
   return true;
 }
 
-async function recheckSend(db: DB, box: any, job: any) {
+async function recheckSend(db: DB, box: any, job: any, recipient: string) {
   await db.transaction(async (tx) => {
     await lockWorkspace(tx, box.workspace_id);
     const current = await one(tx, "SELECT * FROM mailboxes WHERE id=$1", [
@@ -1952,6 +1989,8 @@ async function recheckSend(db: DB, box: any, job: any) {
         : await denied(tx, rule, current, actor, job.id);
     if (reason) throw new MoveNotStarted(reason);
     const scope = automationScope.parse(rule.payload);
+    if (scope.trigger !== "booking" && await optedOutRecipient(tx, box.workspace_id, [recipient]).catch(() => true))
+      throw new MoveNotStarted("suppression_hold");
     if (scope.trigger === "reply" || scope.trigger === "forward") {
       const source = await scopedSource(tx, current, scope);
       if (!source || source.hash !== scope.sourceHash)
@@ -2192,15 +2231,13 @@ export async function useMailboxCapability(
           previous.version !== rule.version
         )
           return reject("idempotency_conflict");
-        const draft = await one(
-          tx,
-          "SELECT id,status FROM drafts WHERE id=$1 AND mailbox_id=$2",
-          [previous.entity_id, box.id],
-        );
+        const draft = await getDraft(tx, actor.user, previous.entity_id, actor);
+        const receipt = draftSaveReceipt(draft);
         return {
+          ...receipt,
           status: "completed",
           execution_id: previous.id,
-          draft: draft ?? null,
+          draft: receipt,
           duplicate: true,
         };
       }
@@ -2211,7 +2248,8 @@ export async function useMailboxCapability(
         body: scope.body,
       }, undefined, actor);
       entityId = draft.id;
-      result = { draft: { id: draft.id, status: draft.status } };
+      const receipt = draftSaveReceipt(draft);
+      result = { ...receipt, draft: receipt };
     } else {
       if (reason) return reject(reason);
       if (scope.trigger === "read" && request.action === "read") {
@@ -2295,7 +2333,7 @@ export async function useMailboxCapability(
           : null,
       ],
     );
-    return { status: "completed", execution_id: executionId, ...result };
+    return { ...result, status: "completed", execution_id: executionId };
   });
 }
 

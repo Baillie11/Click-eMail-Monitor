@@ -1,5 +1,5 @@
 import { mountBookingWebhook, mountAutomationDashboard } from "./automation-http.js";
-import { trashMessage } from "./message-actions.js";
+import { createEmailFolder, getFolderRequest, moveEmail } from "./message-actions.js";
 import express from "express";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
@@ -7,6 +7,7 @@ import { rateLimit } from "express-rate-limit";
 import { z, ZodError } from "zod";
 import { type DB, one } from "./db.js";
 import { config } from "./config.js";
+import { draftAttachmentBase64Limit } from "./draft-attachment-limits.js";
 import {
   id,
   encrypt,
@@ -22,7 +23,8 @@ import {
   issueToken,
   notifyAccount,
 } from "./auth.js";
-import { workspace, mailbox, audit, visibleMailboxes } from "./access.js";
+import { googleEnabled, mountGoogleAuth } from "./google-auth.js";
+import { workspace, mailbox, audit, visibleMailboxes, mailboxCoverage } from "./access.js";
 import {
   providers,
   mailboxSchema,
@@ -41,7 +43,10 @@ import {
   ruleSchema,
 } from "./mail-service.js";
 import { mountOAuth } from "./oauth.js";
+import { mountMicrosoftMailboxes } from "./microsoft-routes.js";
+import { microsoftEnabled } from "./microsoft.js";
 import { mountMcp } from "./mcp.js";
+import { approveOutreachBatch, outreachBatch, recordOutreachOptOut } from "./outreach.js";
 import { checkMailboxNow } from "./worker.js";
 import { digest } from "./security.js";
 export function createApp(db: DB) {
@@ -66,7 +71,14 @@ export function createApp(db: DB) {
     }),
   );
   mountBookingWebhook(app, db);
-  app.use(express.json({ limit: "8mb" }));
+  const parseJson = express.json({ limit: "8mb" });
+  const parseDraftJson = express.json({ limit: draftAttachmentBase64Limit + 2 * 1024 * 1024 });
+  app.use((req, res, next) => {
+    const acceptsDraft =
+      (req.method === "POST" && ["/api/drafts", "/mcp"].includes(req.path)) ||
+      (req.method === "PUT" && /^\/api\/drafts\/[^/]+$/.test(req.path));
+    return (acceptsDraft ? parseDraftJson : parseJson)(req, res, next);
+  });
   app.use(cookieParser());
   app.use(loadSession(db));
   app.use(
@@ -91,6 +103,8 @@ export function createApp(db: DB) {
     res.json({
       demo: config.demo,
       providers,
+      microsoftEnabled: microsoftEnabled(),
+      googleEnabled: googleEnabled(),
       aiEnabled: !!process.env.AI_API_KEY,
       minPollSeconds: config.minPoll,
     }),
@@ -100,8 +114,10 @@ export function createApp(db: DB) {
     res.json({ ok: true });
   });
   authRoutes(app, db);
+  mountGoogleAuth(app, db);
   const oauth = mountOAuth(app, db);
   mountMcp(app, db, oauth);
+  mountMicrosoftMailboxes(app, db);
   app.use("/api", requireUser, requireCsrf);
   mountAutomationDashboard(app, db);
   app.get("/api/me", async (req, res) => {
@@ -114,10 +130,13 @@ export function createApp(db: DB) {
         [req.userId],
       )
     ).rows;
-    res.json({ user, workspaces, csrf: req.csrf });
+    const googleLinked = googleEnabled() && !!(await one(
+      db, "SELECT user_id FROM google_identities WHERE user_id=$1", [req.userId],
+    ));
+    res.json({ user, workspaces, csrf: req.csrf, googleLinked });
   });
   app.get("/api/mailboxes", async (req, res) =>
-    res.json((await db.query(visibleMailboxes, [req.userId])).rows),
+    res.json(await mailboxCoverage(db, req.userId!, true)),
   );
   app.post("/api/mailboxes", async (req, res) => {
     if (config.demo)
@@ -179,14 +198,14 @@ export function createApp(db: DB) {
     for (const kind of ["imap", "smtp"]) {
       try {
         if (kind === "imap") {
-          const c = await imapClient(b);
+          const c = await imapClient(b, db);
           try {
             await c.connect();
           } finally {
             await c.logout().catch(() => c.close());
           }
         } else {
-          const c = await smtpClient(b);
+          const c = await smtpClient(b, db);
           try {
             await c.verify();
           } finally {
@@ -195,7 +214,7 @@ export function createApp(db: DB) {
         }
         result[kind] = "Authentication successful";
       } catch (e) {
-        result[kind] = safeMailError(e);
+        result[kind] = safeMailError(e, b.provider);
       }
     }
     res.json(result);
@@ -246,6 +265,16 @@ export function createApp(db: DB) {
     });
     res.json({ ok: true });
   });
+  app.get("/api/folder-requests/:id", async (req, res) =>
+    res.json(await getFolderRequest(db, req.userId!, req.params.id)));
+  app.post("/api/folder-requests/:id/approve", async (req, res) => {
+    const request = await getFolderRequest(db, req.userId!, req.params.id);
+    if (!request.path) {
+      const result = await createEmailFolder(db, req.userId!, request.mailboxId, request.name);
+      await db.query("UPDATE folder_requests SET confirmed_path=$1,confirmed_at=now() WHERE id=$2", [result.path, request.requestId]);
+    }
+    res.json(await getFolderRequest(db, req.userId!, request.requestId));
+  });
   app.get("/api/mailboxes/:id/folders", async (req, res) => {
     await mailbox(db, req.userId!, req.params.id);
     res.json(
@@ -257,15 +286,31 @@ export function createApp(db: DB) {
       ).rows,
     );
   });
+  app.post("/api/mailboxes/:id/folders", async (req, res) => {
+    const { name } = z
+      .object({ name: z.string().trim().min(1).max(255) })
+      .parse(req.body);
+    const result = await createEmailFolder(db, req.userId!, req.params.id, name);
+    res.status(result.created ? 201 : 200).json(result);
+  });
   app.get("/api/messages", async (req, res) =>
     res.json(await listMessages(db, req.userId!, req.query)),
   );
   app.get("/api/messages/:id", async (req, res) =>
     res.json(await readMessage(db, req.userId!, req.params.id)),
   );
-  app.post("/api/messages/:id/trash", async (req, res) => {
+  app.post("/api/messages/:id/trash", async (req, _res) => {
     z.object({ confirmed: z.literal(true) }).parse(req.body);
-    res.json(await trashMessage(db, req.userId!, req.params.id));
+    throw new HttpError(409, "Preview this exact message and approve the matching Trash execution in CMM.");
+  });
+  app.post("/api/messages/:id/move", async (req, res) => {
+    const target = z
+      .object({
+        mailboxId: z.string().min(1).max(64),
+        path: z.string().min(1).max(512),
+      })
+      .parse(req.body);
+    res.json(await moveEmail(db, req.userId!, req.params.id, target));
   });
   app.get("/api/messages/:id/conversation", async (req, res) => {
     const m = await readMessage(db, req.userId!, req.params.id);
@@ -283,7 +328,7 @@ export function createApp(db: DB) {
     const b = await mailbox(db, req.userId!, m.mailbox_id);
     const index = z.coerce.number().int().min(0).parse(req.params.index);
     if (b.demo) throw new HttpError(404, "Demo attachments are metadata only.");
-    const a = await attachment(b, m, index);
+    const a = await attachment(b, m, index, db);
     res.attachment(a.filename || "attachment");
     res.type("application/octet-stream").send(a.content);
   });
@@ -337,6 +382,14 @@ export function createApp(db: DB) {
         z.boolean().optional().parse(req.body.execute),
       ),
     ),
+  );
+  app.post("/api/outreach/approve", async (req, res) =>
+    res.json(await approveOutreachBatch(db, req.userId!, outreachBatch.parse(req.body))),
+  );
+  app.post("/api/workspaces/:id/outreach/opt-outs", async (req, res) =>
+    res.json(await recordOutreachOptOut(
+      db, req.userId!, req.params.id, z.string().trim().email().max(254).parse(req.body.recipient),
+    )),
   );
   app.post("/api/drafts/:id/send", async (req, res) =>
     res.json(await queueDraft(db, req.userId!, req.params.id)),
@@ -621,16 +674,24 @@ export function createApp(db: DB) {
       ).rows,
     );
   });
-  app.get("/api/connections", async (req, res) =>
-    res.json(
-      (
-        await db.query(
-          "SELECT DISTINCT t.client_id,c.metadata->>'client_name' AS name FROM (SELECT client_id,user_id,expires_at FROM oauth_tokens UNION ALL SELECT client_id,user_id,expires_at FROM oauth_refresh_tokens WHERE used_at IS NULL) t JOIN oauth_clients c ON c.id=t.client_id WHERE t.user_id=$1 AND t.expires_at>now()",
-          [req.userId],
-        )
-      ).rows,
-    ),
-  );
+  app.get("/api/connections", async (req, res) => {
+    const { rows } = await db.query<{
+      client_id: string;
+      metadata: { client_name?: string };
+    }>(
+      `SELECT t.client_id,c.metadata FROM (
+        SELECT client_id FROM oauth_tokens WHERE user_id=$1 AND expires_at>now()
+        UNION
+        SELECT client_id FROM oauth_refresh_tokens
+        WHERE user_id=$1 AND expires_at>now() AND used_at IS NULL
+      ) t JOIN oauth_clients c ON c.id=t.client_id`,
+      [req.userId],
+    );
+    res.json(rows.map(({ client_id, metadata }) => ({
+      client_id,
+      name: metadata.client_name ?? null,
+    })));
+  });
   app.delete("/api/connections/:id", async (req, res) => {
     await db.transaction(async (tx) => {
       await tx.query("DELETE FROM oauth_refresh_tokens WHERE user_id=$1 AND client_id=$2", [req.userId, req.params.id]);

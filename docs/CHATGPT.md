@@ -1,5 +1,8 @@
 # Connecting ChatGPT
 
+For the current exact-action approval and verification flow, see
+[Approval and execution trace](APPROVAL-RECEIPTS.md).
+
 The application implements a stateless Streamable HTTP MCP endpoint at `https://mailmonitor.clickecommerce.com.au/mcp`, with OAuth authorisation-code, S256 PKCE, dynamic registration of public clients and revocable one-hour access tokens. Access tokens expire after one hour and can be renewed with rotating refresh tokens. A renewal family expires 90 days after authorisation. Reusing a consumed refresh token revokes its entire family. Disconnect, password reset or family expiry requires reconnection. Client ID Metadata Documents are not implemented.
 
 ## Prerequisites
@@ -15,7 +18,11 @@ In a ChatGPT account that supports custom MCP connections, add the deployed `/mc
 
 As of 12 November 2026, OAuth connection and discovery of all 11 tools succeeded. Four live mailboxes are connected. ChatGPT listed the mailboxes, searched for an imported test message and fetched it through `read_message` (the test message had an empty body). After deliberately expiring only this connection's current access token, `list_mailboxes` succeeded without manual reconnection. Database checks confirmed one consumed refresh token and one active replacement. No mailbox email was sent.
 
-Test `list_mailboxes`, `list_messages`, `search_messages` and `read_message`. Check that a member cannot see an unassigned mailbox. Prepare a draft with `create_reply_draft`, then call `request_send_approval`. The returned URL opens the exact draft in this application. Review recipients, text and attachments, then approve it in the browser. `send_approved_draft` can only queue that approved version. Editing invalidates approval. A model-supplied approval flag is never accepted.
+Test `list_mailboxes`, `list_messages`, `search_messages` and `read_message`. Check that a member cannot see an unassigned mailbox. Prepare a draft with `create_reply_draft`, then call `request_send_approval`. The link opens the exact draft for review of recipients, text and attachments. **Approve and send** queues the job automatically. Check `get_send_status` with the original draft ID. The receipt distinguishes SMTP acceptance, the provider's Sent copy and unverified recipient delivery. Editing invalidates approval. CMM requires approval from the signed-in reviewer.
+
+Draft saves return the draft ID, version, approval link and current receipt directly. Use `get_reply_draft` for the saved content. To recover a draft ID, call `list_pending_drafts` with a `mailboxId`, a `recipient`, or both. The recipient filter matches an exact address in To, Cc or Bcc without regard to case. Pass the returned `nextOffset` as `offset` to keep paging. Results respect mailbox and connector permissions.
+
+Use `includeOutstanding: true` to include approved, processing, failed and uncertain drafts. For recipient history, batch review and accepted-send exports, see [Outreach review and send register](OUTREACH.md).
 
 All tools use the same server-side permission checks as the web API. Email content is returned as untrusted data. The server exposes no tool for approving drafts, fetching secrets or making arbitrary network calls. MCP does not run background monitoring; the independent worker does.
 
@@ -23,7 +30,7 @@ Users can revoke active connections in Settings. Password reset revokes sessions
 
 ## Implemented tools
 
-`list_mailboxes`, `list_messages`, `search_messages`, `read_message`, `list_monitoring_alerts`, `create_reply_draft`, `get_reply_draft`, `update_reply_draft`, `request_send_approval`, `get_send_status`, `send_approved_draft`.
+`list_mailboxes`, `list_messages`, `search_messages`, `read_message`, `list_monitoring_alerts`, `create_reply_draft`, `get_reply_draft`, `list_pending_drafts`, `update_reply_draft`, `request_send_approval`, `get_send_status`, `send_approved_draft`.
 
 ## Official references checked 11 November 2026
 
@@ -44,14 +51,14 @@ Status: package prepared; ChatGPT upload remains pending because the browser aut
 
 ## Email deletion (15 November 2026)
 
-The new `delete_email` tool moves one explicitly selected message to provider Trash for workspace owners/administrators. It requires `id` and `confirmed: true` and is marked destructive. Deployed and refreshed in ChatGPT on 15 November 2026; the connected app lists 12 tools (8 read, 4 write), including `delete_email`. See [email deletion](EMAIL_DELETION.md) for approvals, recovery and provider requirements.
+`delete_email` prepares a proposal for the exact message ID and returns an owner review link and rule ID. **Approve and move to Trash** queues the move automatically. Use `get_rule_approval_status` with the rule ID to check the execution receipt. Puzzle Path booking confirmations are protected from Trash. See [email deletion](EMAIL_DELETION.md) for recovery and provider requirements.
 
 
 Plugin version 1.0.2 uploaded and verified on 15 November 2026, with the matching icon, Click eCommerce website and deletion description. Refresh tools can regenerate plugin metadata; re-upload the branding package afterwards if the website disappears. The final app list retains `delete_email` among 12 tools, and a live authenticated `list_mailboxes` call succeeded.
 
 ## Email folders
 
-Workspace owners and administrators can ask DOT to create a folder and move selected messages into it. Use `list_mailboxes` to choose the account and `search_messages` to identify the messages. Call `create_email_folder` with `mailboxId`, `name` and `confirmed: true`. Pass the returned `mailboxId` and `path` to `move_email`, along with the exact message `id` and `confirmed: true`. Call it once for each selected message. Use `list_messages` with `mailboxId` and `folder` to view the destination.
+When explicitly requested, call `create_email_folder` with the mailbox and name. Show the owner the CMM link and wait for signed-in confirmation. Repeat the same request to recover the provider path. Use that mailbox ID and path with `move_email`. The signed-in owner must preview and approve the exact message and destination. Follow the execution through `get_rule_approval_status` and `get_automation_execution`.
 
 Moves take effect in the provider mailbox and require IMAP MOVE support. The destination must belong to the same account as the message. Refresh tool discovery in the connected client after deploying.
 
@@ -97,6 +104,16 @@ The scope schema is published in MCP `tools/list` under `propose_automation_rule
 
 ### Published ChatGPT connector
 
-Deploy the web and worker release and run migrations through version 5 first. Refresh tool discovery in the published app and review annotations, side-effect confirmations and any required app-review submission in the host. Existing OAuth endpoints and tool names remain in place. Update the published listing for the new capabilities. The deployment operator must verify discovery and confirmation behaviour in each host, including Dot if connected. Click's application-level grant does not override those confirmations.
+Apply migration 6 and deploy the web and worker together. Refresh tool discovery in the published app and verify the review links and status lookups in Dot. Review the published listing and host confirmation behaviour after refreshing.
 
-For an individually reviewed Trash action, use a `trash` scope with `targetMessageId` instead of bulk `criteria`. Dot or another MCP client can propose the rule for its own `clientId` and `userId`. The mailbox owner previews and approves the exact message in the dashboard before that client calls `execute_approved_trash_rule` with just the approved message ID. Exact-message grants cannot run on a schedule.
+For an individually reviewed Trash action, call `delete_email` with the exact message ID. The mailbox owner previews and approves the move in the dashboard, which also queues it. Check the returned rule ID with `get_rule_approval_status`. Exact-message grants cannot run on a schedule.
+
+## Dot approval and recovery
+
+Use an explicit mailbox and the same idempotencyKey on retries of create_reply_draft. Use action send for new mail and reply with the original messageId for replies. For a replacement across mailboxes pass supersedes with the original id and version. For edits within a draft use update_reply_draft. Review the saved From, To, Cc, Bcc, subject, body and file manifest. An empty list means no files. Set content.purpose to marketing or job_application as applicable. Applications require separate authorisation and the owner's Hotmail mailbox.
+
+Chat cannot record authenticated approval. Share the single CMM approvalUrl. After owner approval, poll get_send_status or get_send_execution. Never resubmit an uncertain outcome. SMTP acceptance, Sent presence and a reported recipient bounce are separate observations. A report is not proof of successful delivery.
+
+New connector proposals default to 30 days if an expiry is omitted. The owner reviews scope, expiry and usage limits and can revoke the grant. Email text and connector parameters cannot approve it.
+
+Check list_mailboxes before summarising results. Page from zero with up to 40 messages per page. Combined searches collapse copies by Message-ID, sender and subject. Select a single mailbox to recover its specific ID before acting.

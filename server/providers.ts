@@ -5,6 +5,8 @@ import { simpleParser } from "mailparser";
 import { z } from "zod";
 import { safeEndpoint, decrypt, cleanHtml } from "./security.js";
 import { config } from "./config.js";
+import type { DB } from "./db.js";
+import { microsoftAccessToken, microsoftEnabled } from "./microsoft.js";
 export const connectionSchema = z.object({
   host: z.string().min(1).max(253),
   port: z.number().int(),
@@ -45,17 +47,28 @@ export const providers = {
     instructions:
       "Use the secure connection settings supplied by your email provider.",
   },
+  microsoft: {
+    name: "Microsoft (Outlook.com / Hotmail)",
+    get status() {
+      return microsoftEnabled() ? "Ready to connect" : "Sign-in unavailable";
+    },
+    instructions:
+      "Enable IMAP in Outlook.com and connect using Microsoft sign-in.",
+  },
 };
-export async function imapClient(box: any) {
+export async function imapClient(box: any, db?: DB) {
   const s = box.settings.imap;
   const endpoint = await safeEndpoint(s.host, s.port, "imap");
-  const secret = decrypt(box.secret);
+  const auth =
+    box.provider === "microsoft"
+      ? { user: s.username, accessToken: await microsoftAccessToken(box, db) }
+      : { user: s.username, pass: decrypt(box.secret).password };
   return new ImapFlow({
     host: endpoint.host,
     port: s.port,
     secure: s.tls === "tls",
     doSTARTTLS: s.tls === "starttls",
-    auth: { user: s.username, pass: secret.password },
+    auth,
     tls: {
       servername: endpoint.servername,
       rejectUnauthorized: true,
@@ -68,16 +81,36 @@ export async function imapClient(box: any) {
     disableAutoIdle: true,
   });
 }
-export async function smtpClient(box: any) {
+export async function smtpClient(box: any, db?: DB) {
   const s = box.settings.smtp;
   const endpoint = await safeEndpoint(s.host, s.port, "smtp");
+  if (box.provider === "microsoft") {
+    const accessToken = await microsoftAccessToken(box, db);
+    return smtpTransport(endpoint, s, {
+      type: "OAuth2",
+      user: s.username,
+      accessToken,
+    });
+  }
   const secret = decrypt(box.secret);
+  return smtpTransport(endpoint, s, {
+    user: s.username,
+    pass: secret.smtpPassword || secret.password,
+  });
+}
+function smtpTransport(
+  endpoint: Awaited<ReturnType<typeof safeEndpoint>>,
+  settings: z.infer<typeof connectionSchema>,
+  auth:
+    | { user: string; pass: string }
+    | { type: "OAuth2"; user: string; accessToken: string },
+) {
   return nodemailer.createTransport({
     host: endpoint.host,
-    port: s.port,
-    secure: s.tls === "tls",
+    port: settings.port,
+    secure: settings.tls === "tls",
     requireTLS: true,
-    auth: { user: s.username, pass: secret.smtpPassword || secret.password },
+    auth,
     tls: {
       servername: endpoint.servername,
       rejectUnauthorized: true,
@@ -94,6 +127,7 @@ export async function parseMessage(source: Buffer) {
   if (source.length > config.maxMessageBytes)
     throw new Error("Message exceeds import size limit.");
   const p = await simpleParser(source, {
+    keepDeliveryStatus: true,
     skipHtmlToText: true,
     skipTextToHtml: true,
   });
@@ -110,7 +144,7 @@ export async function parseMessage(source: Buffer) {
       "",
     subject: p.subject || "(No subject)",
     sender: addresses(p.from)[0]?.address || "",
-    recipients: { to: addresses(p.to), cc: addresses(p.cc) },
+    recipients: { to: addresses(p.to), cc: addresses(p.cc), bcc: addresses(p.bcc) },
     receivedAt: p.date || new Date(),
     body: (p.text || "").slice(0, 200000),
     html: cleanHtml(p.html || ""),
@@ -122,14 +156,35 @@ export async function parseMessage(source: Buffer) {
     })),
     headers: {
       senderName: addresses(p.from)[0]?.name || "",
-      organization: typeof p.headers.get("organization") === "string" ? p.headers.get("organization") : "",
+      organization:
+        typeof p.headers.get("organization") === "string"
+          ? p.headers.get("organization")
+          : "",
       autoSubmitted: String(p.headers.get("auto-submitted") || ""),
-      returnPath: p.headerLines.find((line) => line.key === "return-path")?.line.split(":").slice(1).join(":").trim() || "",
-      deliveryReport: p.headerLines.some((line) => line.key === "content-type" && /multipart\/report|delivery-status/iu.test(line.line)),
+      returnPath:
+        p.headerLines
+          .find((line) => line.key === "return-path")
+          ?.line.split(":")
+          .slice(1)
+          .join(":")
+          .trim() || "",
+      deliveryReport: p.headerLines.some(
+        (line) =>
+          line.key === "content-type" &&
+          /multipart\/report|delivery-status/iu.test(line.line),
+      ),
       precedence: String(p.headers.get("precedence") || ""),
       listId: Boolean(p.headers.get("list-id")),
-      listIdentifier: String(p.headerLines.find((line) => line.key === "list-id")?.line.match(/<([^<>]+)>/)?.[1] ?? ""),
-      important: Boolean(p.headers.get("importance") || p.headers.get("priority") || p.headers.get("x-priority")),
+      listIdentifier: String(
+        p.headerLines
+          .find((line) => line.key === "list-id")
+          ?.line.match(/<([^<>]+)>/)?.[1] ?? "",
+      ),
+      important: Boolean(
+        p.headers.get("importance") ||
+        p.headers.get("priority") ||
+        p.headers.get("x-priority"),
+      ),
       inReplyTo: p.inReplyTo || null,
       references: p.references || [],
       replyTo: addresses(p.replyTo),
@@ -137,8 +192,13 @@ export async function parseMessage(source: Buffer) {
     parsed: p,
   };
 }
-export async function attachment(box: any, message: any, index: number) {
-  const client = await imapClient(box);
+export async function attachment(
+  box: any,
+  message: any,
+  index: number,
+  db?: DB,
+) {
+  const client = await imapClient(box, db);
   await client.connect();
   try {
     const lock = await client.getMailboxLock(message.folder);

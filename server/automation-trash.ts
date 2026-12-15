@@ -38,6 +38,17 @@ export function hasProtectedContent(message: Record<string, unknown>) {
   );
 }
 
+export function isPuzzlePathBooking(message: Record<string, unknown>) {
+  const content = [
+    message.sender,
+    message.subject,
+    message.body,
+    String(message.html ?? "").replace(/<[^>]*>/g, " "),
+  ].join("\n");
+  return /\bpuzzle[\s._-]*path\b/iu.test(content) &&
+    /\b(bookings?|reservations?|confirm(?:ation|ed))\b/iu.test(content);
+}
+
 export function hasProtectedFlags(flags?: Set<string>) {
   return [...(flags ?? [])].some((flag) =>
     /flagged|important|protected|deleted/i.test(flag),
@@ -68,6 +79,7 @@ export function matchesTrash(criteria: TrashCriteria, message: any) {
     !Number(message.protected_flags) &&
     !message.attachments?.length &&
     !hasProtectedContent(message) &&
+    !isPuzzlePathBooking(message) &&
     !criteria.excludeSenders.some(
       (address) => address.toLowerCase() === sender,
     ) &&
@@ -153,6 +165,7 @@ export async function moveAutomationMessage(
   makeClient = imapClient,
   expectedDestination?: string,
   folderMove = false,
+  db?: DB,
 ): Promise<MoveIdentity | null> {
   if (box.demo) {
     await recheck(new Set());
@@ -162,7 +175,7 @@ export async function moveAutomationMessage(
       uidvalidity: "demo-automation",
     };
   }
-  const client = await makeClient(box).catch(() => {
+  const client = await makeClient(box, db).catch(() => {
     throw new MoveNotStarted("provider_unavailable");
   });
   let started = false;
@@ -207,7 +220,7 @@ export async function moveAutomationMessage(
         { uid: true },
       );
       if (
-        !current ||
+        !current || current.uid !== source.uid ||
         (source.message_id && current.envelope?.messageId !== source.message_id)
       )
         throw new MoveNotStarted("message_identity_changed");
@@ -233,7 +246,7 @@ export async function moveAutomationMessage(
       if (!client.mailbox || String(client.mailbox.uidValidity) !== destination.uidvalidity)
         return null;
       const found = await client.fetchOne(destination.uid, { uid: true, envelope: true }, { uid: true });
-      if (!found || (source.message_id && found.envelope?.messageId !== source.message_id))
+      if (!found || found.uid !== destination.uid || (source.message_id && found.envelope?.messageId !== source.message_id))
         return null;
       return destination;
     } finally {
